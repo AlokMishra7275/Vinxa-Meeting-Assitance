@@ -1,0 +1,115 @@
+import { useState } from 'react';
+import { Link } from 'react-router-dom';
+import { Search, Sparkles, Loader2, ArrowRight } from 'lucide-react';
+import { api } from '../services/api.js';
+import { formatMeetingDate } from '../utils/formatters.js';
+
+export function SearchPage() {
+  const [query, setQuery] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [result, setResult] = useState(null);
+  const [error, setError] = useState('');
+
+  const handleSearch = async (e) => {
+    e.preventDefault();
+    if (!query.trim()) return;
+    setLoading(true);
+    setError('');
+    try {
+      const { data } = await api.post('/meetings/search', { query: query.trim() });
+      setResult(data);
+    } catch (err) {
+      setError(err.response?.data?.error || 'Search failed.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h1 className="text-2xl font-semibold tracking-tight text-white">AI Meeting Search</h1>
+        <p className="text-sm text-slate-400 mt-1">
+          Ask questions across your past meetings, decisions, action items, and transcripts.
+        </p>
+      </div>
+
+      <form onSubmit={handleSearch} className="flex flex-col sm:flex-row gap-3">
+        <div className="relative flex-1">
+          <Search className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
+          <input
+            type="text"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="e.g. What did we decide about the login page deadline?"
+            className="w-full pl-10 pr-4 py-3 rounded-xl bg-[#0e1422] border border-white/[0.1] text-sm text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500/60"
+          />
+        </div>
+        <button
+          type="submit"
+          disabled={loading}
+          className="inline-flex items-center justify-center gap-2 px-5 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-medium transition-colors shrink-0 cursor-pointer disabled:opacity-60"
+        >
+          {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
+          Ask Vinxa
+        </button>
+      </form>
+
+      {error && (
+        <div className="p-4 rounded-xl bg-rose-500/10 border border-rose-500/25 text-sm text-rose-200">
+          {error}
+        </div>
+      )}
+
+      {result && (
+        <div className="space-y-5">
+          <div className="p-5 rounded-2xl bg-indigo-500/[0.07] border border-indigo-500/25 space-y-2">
+            <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-indigo-300">
+              <Sparkles className="w-3.5 h-3.5" />
+              Answer
+            </div>
+            <p className="text-sm text-slate-100 leading-relaxed whitespace-pre-line">
+              {result.answer}
+            </p>
+          </div>
+
+          {result.matches?.length > 0 && (
+            <div className="space-y-3">
+              <h2 className="text-sm font-semibold text-slate-300">Referenced Meetings</h2>
+              {result.matches.map((m) => (
+                <div
+                  key={m.meetingId}
+                  className="p-4 rounded-2xl bg-[#0e1422] border border-white/[0.08] space-y-2.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-semibold text-white">{m.title}</h3>
+                      <p className="text-xs text-slate-400">{formatMeetingDate(m.startedAt)}</p>
+                    </div>
+                    <Link
+                      to={`/app/meetings/${m.meetingId}`}
+                      className="inline-flex items-center gap-1 text-xs font-medium text-indigo-300 hover:text-indigo-200"
+                    >
+                      Open Notes
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </Link>
+                  </div>
+                  {m.matchingSegments?.length > 0 && (
+                    <div className="space-y-1.5 pt-1">
+                      {m.matchingSegments.map((seg, idx) => (
+                        <p key={idx} className="text-xs text-slate-300 bg-[#090d16] p-2.5 rounded-lg">
+                          <span className="font-mono text-slate-500">[{seg.timestampLabel}]</span>{' '}
+                          <strong className="text-indigo-300">{seg.speaker}:</strong> {seg.text}
+                        </p>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

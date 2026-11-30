@@ -1,0 +1,33 @@
+import { Router } from 'express';
+import { isDatabaseConnected } from '../config/db.js';
+import { getProviderReadiness, env } from '../config/env.js';
+
+const router = Router();
+
+router.get('/', (_req, res) => {
+  const readiness = getProviderReadiness();
+  const dbConnected = isDatabaseConnected();
+
+  const missingKeys = [];
+  if (!readiness.databaseConfigured) missingKeys.push('MONGODB_URI');
+  if (!readiness.sttConfigured) missingKeys.push('DEEPGRAM_API_KEY');
+  if (!readiness.aiConfigured) missingKeys.push('GEMINI_API_KEY or OPENAI_API_KEY');
+
+  return res.json({
+    ok: true,
+    service: 'vinxa-api',
+    timestamp: new Date().toISOString(),
+    databaseConnected: dbConnected,
+    providers: readiness,
+    missingKeys,
+    // Diagnostic: show key lengths (never values) so you can verify .env loaded
+    _debug: {
+      deepgramKeyLength: env.deepgramApiKey?.length ?? 0,
+      geminiKeyLength: env.geminiApiKey?.length ?? 0,
+      mongoUriSet: Boolean(env.mongoUri),
+      nodeEnv: env.nodeEnv,
+    },
+  });
+});
+
+export default router;

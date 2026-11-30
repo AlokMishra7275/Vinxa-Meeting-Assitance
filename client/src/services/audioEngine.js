@@ -1,0 +1,366 @@
+/**
+ * Vinxa Real-Time Audio Capture Engine
+ * Supports:
+ * 1. Microphone via navigator.mediaDevices.getUserMedia()
+ * 2. Browser Tab via navigator.mediaDevices.getDisplayMedia()
+ * 3. Combined (Mic + Tab) mixed cleanly via Web Audio API AudioContext + MediaStreamAudioDestinationNode
+ */
+
+export function checkBrowserSupport() {
+  const hasMediaDevices = typeof navigator !== 'undefined' && Boolean(navigator.mediaDevices);
+  const hasGetUserMedia = hasMediaDevices && typeof navigator.mediaDevices.getUserMedia === 'function';
+  const hasGetDisplayMedia = hasMediaDevices && typeof navigator.mediaDevices.getDisplayMedia === 'function';
+  const hasMediaRecorder = typeof window !== 'undefined' && typeof window.MediaRecorder === 'function';
+  const hasAudioContext =
+    typeof window !== 'undefined' &&
+    Boolean(window.AudioContext || window.webkitAudioContext);
+
+  return {
+    hasGetUserMedia,
+    hasGetDisplayMedia,
+    hasMediaRecorder,
+    hasAudioContext,
+    supported: hasGetUserMedia && hasMediaRecorder && hasAudioContext,
+  };
+}
+
+export function getSupportedMimeType() {
+  if (typeof MediaRecorder === 'undefined') return '';
+  const candidates = [
+    'audio/webm;codecs=opus',
+    'audio/webm',
+    'audio/ogg;codecs=opus',
+    'audio/mp4',
+  ];
+  for (const type of candidates) {
+    if (MediaRecorder.isTypeSupported(type)) {
+      return type;
+    }
+  }
+  return '';
+}
+
+function mapMediaError(err, sourceType) {
+  const name = err?.name || '';
+  if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+    return sourceType === 'tab'
+      ? 'Screen/tab sharing permission was denied or cancelled. Please allow sharing and enable "Share tab audio".'
+      : 'Microphone permission was denied. Please allow microphone access in your browser address bar.';
+  }
+  if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+    return 'No microphone device was detected on your system. Connect a microphone and try again.';
+  }
+  if (name === 'NotReadableError' || name === 'TrackStartError') {
+    return 'Your audio device is currently busy or unavailable to the browser.';
+  }
+  if (name === 'AbortError') {
+    return 'Audio capture request was aborted.';
+  }
+  return err?.message || 'Unable to access audio input.';
+}
+
+export class VinxaAudioEngine {
+  constructor() {
+    this.micStream = null;
+    this.tabStream = null;
+    this.mixedStream = null;
+    this.audioContext = null;
+    this.analyser = null;
+    this.mediaRecorder = null;
+    this.mimeType = getSupportedMimeType();
+    this.onChunk = null;
+    this.onExternalStop = null;
+    this.onError = null;
+    this.isActive = false;
+    this.pendingChunkReads = new Set();
+  }
+
+  /**
+   * Acquires real browser media streams based on source ('microphone' | 'tab' | 'combined').
+   * Strictly rejects if required audio tracks are missing or inactive.
+   */
+  async acquireStreams(source = 'microphone') {
+    await this.releaseAll();
+
+    const support = checkBrowserSupport();
+    if (!support.supported) {
+      throw new Error(
+        'Your browser does not support required MediaRecorder / Web Audio APIs. Please use desktop Google Chrome or Microsoft Edge.'
+      );
+    }
+
+    if (source === 'microphone' || source === 'combined') {
+      try {
+        this.micStream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+          video: false,
+        });
+        console.info('[Audio] Microphone permission granted');
+      } catch (err) {
+        await this.releaseAll();
+        throw new Error(mapMediaError(err, 'microphone'));
+      }
+
+      const liveMicTracks = this.micStream.getAudioTracks().filter((t) => t.readyState === 'live');
+      if (liveMicTracks.length === 0) {
+        await this.releaseAll();
+        throw new Error('Microphone stream has no active audio track.');
+      }
+    }
+
+    if (source === 'tab' || source === 'combined') {
+      if (!support.hasGetDisplayMedia) {
+        await this.releaseAll();
+        throw new Error(
+          'Browser tab audio capture (getDisplayMedia) is not supported in this browser.'
+        );
+      }
+
+      try {
+        this.tabStream = await navigator.mediaDevices.getDisplayMedia({
+          video: true,
+          audio: {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+          },
+        });
+      } catch (err) {
+        await this.releaseAll();
+        throw new Error(mapMediaError(err, 'tab'));
+      }
+
+      const tabAudioTracks = this.tabStream.getAudioTracks().filter((t) => t.readyState === 'live');
+      if (!tabAudioTracks || tabAudioTracks.length === 0) {
+        await this.releaseAll();
+        throw new Error(
+          'No tab audio track was shared. In Chrome/Edge, choose a browser tab and switch ON "Also share tab audio".'
+        );
+      }
+      console.info('[Audio] Browser tab audio stream granted');
+
+      for (const vt of this.tabStream.getVideoTracks()) {
+        vt.stop();
+        this.tabStream.removeTrack(vt);
+      }
+
+      for (const at of tabAudioTracks) {
+        at.addEventListener('ended', () => {
+          if (this.isActive) {
+            this.onExternalStop?.('Browser tab sharing was stopped.');
+          }
+        });
+      }
+    }
+
+    if (this.micStream) {
+      for (const at of this.micStream.getAudioTracks()) {
+        at.addEventListener('ended', () => {
+          if (this.isActive) {
+            this.onExternalStop?.('Microphone input was disconnected.');
+          }
+        });
+      }
+    }
+
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    this.audioContext = new AudioCtx({ sampleRate: 48000 });
+    if (this.audioContext.state === 'suspended') {
+      await this.audioContext.resume();
+    }
+
+    const destination = this.audioContext.createMediaStreamDestination();
+    this.analyser = this.audioContext.createAnalyser();
+    this.analyser.fftSize = 128;
+    this.analyser.smoothingTimeConstant = 0.78;
+
+    const gainNode = this.audioContext.createGain();
+    gainNode.gain.value = 1.0;
+
+    if (this.micStream && this.micStream.getAudioTracks().length > 0) {
+      const micSource = this.audioContext.createMediaStreamSource(this.micStream);
+      micSource.connect(gainNode);
+    }
+
+    if (this.tabStream && this.tabStream.getAudioTracks().length > 0) {
+      const tabSource = this.audioContext.createMediaStreamSource(this.tabStream);
+      tabSource.connect(gainNode);
+    }
+
+    gainNode.connect(this.analyser);
+    gainNode.connect(destination);
+
+    this.mixedStream = destination.stream;
+    const mixedAudioTracks = this.mixedStream.getAudioTracks().filter((t) => t.readyState === 'live');
+    if (mixedAudioTracks.length === 0) {
+      await this.releaseAll();
+      throw new Error('Failed to initialize mixed audio output stream.');
+    }
+
+    console.info('[Audio] Audio stream initialized');
+
+    return {
+      micConnected: Boolean(this.micStream && this.micStream.getAudioTracks().some((t) => t.readyState === 'live')),
+      tabConnected: Boolean(this.tabStream && this.tabStream.getAudioTracks().some((t) => t.readyState === 'live')),
+      micLabel: this.micStream?.getAudioTracks()?.[0]?.label || null,
+      tabLabel: this.tabStream?.getAudioTracks()?.[0]?.label || null,
+      mimeType: this.mimeType,
+      sampleRate: this.audioContext.sampleRate,
+    };
+  }
+
+  startRecorder({ onChunk, onExternalStop, onError, timesliceMs = 250 }) {
+    if (!this.mixedStream) {
+      throw new Error('No active audio stream. Acquire audio source before recording.');
+    }
+
+    this.onChunk = onChunk;
+    this.onExternalStop = onExternalStop;
+    this.onError = onError;
+    this.isActive = true;
+
+    this._createAndStartMediaRecorder(timesliceMs);
+    console.info('[Recording] Recording started');
+  }
+
+  _createAndStartMediaRecorder(timesliceMs = 250) {
+    if (!this.mixedStream) return;
+
+    const options = this.mimeType ? { mimeType: this.mimeType } : undefined;
+    const recorder = new MediaRecorder(this.mixedStream, options);
+
+    recorder.ondataavailable = (event) => {
+      if (event.data && event.data.size > 0 && this.onChunk) {
+        const readPromise = event.data
+          .arrayBuffer()
+          .then((arrayBuffer) => {
+            this.onChunk?.(arrayBuffer);
+          })
+          .catch((err) => {
+            this.onError?.(err?.message || 'Failed to read audio chunk.');
+          })
+          .finally(() => {
+            this.pendingChunkReads.delete(readPromise);
+          });
+        this.pendingChunkReads.add(readPromise);
+      }
+    };
+
+    recorder.onerror = (event) => {
+      this.onError?.(event?.error?.message || 'MediaRecorder encountered an error.');
+    };
+
+    recorder.start(timesliceMs);
+    this.mediaRecorder = recorder;
+  }
+
+  restartRecorder(timesliceMs = 250) {
+    if (!this.mixedStream || !this.isActive) return;
+    if (this.mediaRecorder && this.mediaRecorder.state !== 'inactive') {
+      try {
+        this.mediaRecorder.ondataavailable = null;
+        this.mediaRecorder.stop();
+      } catch {
+        // Ignore stop errors
+      }
+    }
+    this._createAndStartMediaRecorder(timesliceMs);
+  }
+
+  pause() {
+    if (this.mediaRecorder && this.mediaRecorder.state === 'recording') {
+      this.mediaRecorder.pause();
+    }
+  }
+
+  resume(timesliceMs = 250) {
+    this.restartRecorder(timesliceMs);
+  }
+
+  getWaveformData(targetArray) {
+    if (!this.analyser || !targetArray) return false;
+    this.analyser.getByteFrequencyData(targetArray);
+    return true;
+  }
+
+  /**
+   * Stops MediaRecorder gracefully and awaits the final flushed chunk before resolving.
+   */
+  async stopRecordingAsync() {
+    const recorder = this.mediaRecorder;
+
+    // Capture whether something was actively recording BEFORE clearing state
+    const wasActive = this.isActive && recorder != null && recorder.state !== 'inactive';
+
+    this.isActive = false;
+    this.mediaRecorder = null;
+
+    if (recorder && recorder.state !== 'inactive') {
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 1500);
+        recorder.addEventListener(
+          'stop',
+          () => {
+            clearTimeout(timer);
+            resolve();
+          },
+          { once: true }
+        );
+        try {
+          if (recorder.state === 'recording') {
+            recorder.requestData();
+          }
+          recorder.stop();
+        } catch {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+    }
+
+    if (this.pendingChunkReads.size > 0) {
+      await Promise.allSettled(Array.from(this.pendingChunkReads));
+    }
+
+    if (wasActive) {
+      console.info('[Recording] Recording stopped');
+    }
+  }
+
+  async releaseAll() {
+    await this.stopRecordingAsync();
+
+    const stopTracks = (stream) => {
+      if (!stream) return;
+      for (const track of stream.getTracks()) {
+        try {
+          track.stop();
+        } catch {
+          // Ignore
+        }
+      }
+    };
+
+    stopTracks(this.micStream);
+    stopTracks(this.tabStream);
+    stopTracks(this.mixedStream);
+
+    this.micStream = null;
+    this.tabStream = null;
+    this.mixedStream = null;
+
+    if (this.audioContext) {
+      try {
+        await this.audioContext.close();
+      } catch {
+        // Ignore
+      }
+      this.audioContext = null;
+    }
+    this.analyser = null;
+  }
+}
