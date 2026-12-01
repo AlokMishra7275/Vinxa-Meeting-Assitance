@@ -1,7 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { formatTimestamp, extractSpeakerLabel, parseDeepgramResult } from '../src/services/sttService.js';
+import {
+  formatTimestamp,
+  extractSpeakerLabel,
+  parseDeepgramResult,
+  DeepgramStreamSession,
+} from '../src/services/sttService.js';
 import { mergeTranscriptSegments } from '../src/sockets/recordingSocket.js';
 import {
   buildFormattedTranscript,
@@ -67,6 +72,10 @@ test('sttService formats timestamps and extracts dominant diarized speaker', () 
   );
   assert.equal(merged.length, 2);
   assert.equal(merged[0].segmentId, 's1');
+
+  const webmStt = new DeepgramStreamSession({ meetingId: 'm1', mimeType: 'audio/webm;codecs=opus' });
+  assert.equal(webmStt._hasExpectedHeader(Buffer.from([0x1a, 0x45, 0xdf, 0xa3])), true);
+  assert.equal(webmStt._hasExpectedHeader(Buffer.from([0x43, 0xc3, 0x81, 0x00])), false);
 });
 
 test('aiService strictly normalizes unassigned/unspecified fields without fabrication', async () => {

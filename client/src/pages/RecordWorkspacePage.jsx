@@ -57,6 +57,8 @@ export function RecordWorkspacePage() {
   const seenIdsRef = useRef(new Set());
   const isInitialConnectRef = useRef(true);
   const emittedChunkCountRef = useRef(0);
+  const sttRestartCountRef = useRef(0);
+  const isRestartingSttRef = useRef(false);
 
   const browserSupport = checkBrowserSupport();
 
@@ -155,13 +157,14 @@ export function RecordWorkspacePage() {
       const wasReconnect = !isInitialConnectRef.current;
       isInitialConnectRef.current = false;
 
-      // On reconnect mid-recording, re-attach session and await Deepgram readiness before restarting MediaRecorder
+      // On reconnect mid-recording, halt old recorder BEFORE re-attaching session so stale chunks don't precede the fresh WebM header
       if (
         wasReconnect &&
         meetingIdRef.current &&
         (statusRef.current === RECORDING_STATES.RECORDING ||
           statusRef.current === RECORDING_STATES.PAUSED)
       ) {
+        audioEngineRef.current?.haltRecorderForRestart();
         socket.emit(
           'start-session',
           {
@@ -183,6 +186,9 @@ export function RecordWorkspacePage() {
     socket.on('disconnect', (reason) => {
       setSocketState('disconnected');
       console.warn('[Socket] Disconnected:', reason);
+      if (statusRef.current === RECORDING_STATES.RECORDING) {
+        audioEngineRef.current?.haltRecorderForRestart();
+      }
       if (statusRef.current === RECORDING_STATES.PROCESSING) {
         setStatusSynced(RECORDING_STATES.ERROR);
         setErrorBanner(
@@ -203,12 +209,45 @@ export function RecordWorkspacePage() {
       });
 
       if (nextStatus === 'connected') {
+        sttRestartCountRef.current = 0;
+        isRestartingSttRef.current = false;
         console.info('[Transcription] Deepgram live stream ready');
       } else if (nextStatus === 'error') {
-        console.error('[Transcription] STT error:', payload.message);
+        console.error('[Transcription] STT error:', payload.code || '', payload.message);
         setErrorBanner(payload.message || 'Deepgram connection failed.');
       } else if (nextStatus === 'disconnected' && statusRef.current === RECORDING_STATES.RECORDING) {
-        console.warn('[Transcription] STT stream disconnected');
+        console.warn(
+          `[Transcription] STT stream disconnected (code: ${payload.code ?? 'n/a'}, reason: ${payload.reason || 'none'}, forwardedChunks: ${payload.forwardedChunks ?? 'n/a'})`
+        );
+        if (!isRestartingSttRef.current && sttRestartCountRef.current < 5 && socket.connected) {
+          isRestartingSttRef.current = true;
+          sttRestartCountRef.current += 1;
+          audioEngineRef.current?.haltRecorderForRestart();
+          console.info(
+            `[Transcription] Reconnecting STT stream (attempt ${sttRestartCountRef.current}/5)...`
+          );
+          setTimeout(() => {
+            if (statusRef.current !== RECORDING_STATES.RECORDING || !socket.connected) {
+              isRestartingSttRef.current = false;
+              return;
+            }
+            socket.emit(
+              'restart-stt-stream',
+              {
+                timeOffsetSeconds: elapsedRef.current,
+                mimeType: audioEngineRef.current?.mimeType || '',
+              },
+              (ack) => {
+                isRestartingSttRef.current = false;
+                if (ack?.ok && ack?.sttReady && statusRef.current === RECORDING_STATES.RECORDING) {
+                  audioEngineRef.current?.restartRecorder(250);
+                } else if (ack?.sttError) {
+                  setErrorBanner(ack.sttError);
+                }
+              }
+            );
+          }, 800);
+        }
       }
     });
 

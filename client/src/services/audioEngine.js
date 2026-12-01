@@ -299,9 +299,7 @@ export class VinxaAudioEngine {
     );
   }
 
-  restartRecorder(timesliceMs = 250) {
-    if (!this.mixedStream || !this.isActive) return;
-    // Advance epoch before stopping old recorder so in-flight blobs cannot leak into the new Deepgram stream
+  haltRecorderForRestart() {
     this.recorderEpoch += 1;
     if (this.mediaRecorder && this.mediaRecorder.state !== 'inactive') {
       try {
@@ -312,6 +310,12 @@ export class VinxaAudioEngine {
         // Ignore stop errors
       }
     }
+    this.mediaRecorder = null;
+  }
+
+  restartRecorder(timesliceMs = 250) {
+    if (!this.mixedStream || !this.isActive) return;
+    this.haltRecorderForRestart();
     this._createAndStartMediaRecorder(timesliceMs);
   }
 

@@ -206,12 +206,17 @@ export class DeepgramStreamSession {
       this.isReady = false;
       this.stopKeepAlive();
       const reasonText = reason ? reason.toString() : '';
-      console.log(`[Deepgram] Connection closed (meeting: ${this.meetingId}, code: ${code}${reasonText ? `, reason: ${reasonText}` : ''})`);
-      this._settleReady({ ready: false, code, message: 'Deepgram connection closed.' });
+      console.log(
+        `[Deepgram] Connection closed (meeting: ${this.meetingId}, code: ${code}, forwardedChunks: ${this.forwardedChunks}${reasonText ? `, reason: ${reasonText}` : ''})`
+      );
+      this._settleReady({ ready: false, code, reason: reasonText, message: 'Deepgram connection closed.' });
       if (!this.isClosing) {
         this.onStatus?.('disconnected', {
           code,
-          message: 'Transcription service disconnected.',
+          reason: reasonText,
+          forwardedChunks: this.forwardedChunks,
+          forwardedBytes: this.forwardedBytes,
+          message: `Transcription service disconnected (code ${code}${reasonText ? `: ${reasonText}` : ''}).`,
         });
       }
     });
@@ -248,11 +253,26 @@ export class DeepgramStreamSession {
     }
   }
 
+  _hasExpectedHeader(buffer) {
+    if (!buffer || buffer.length < 4) return false;
+    const magic = buffer.subarray(0, 4).toString('hex');
+    const mime = (this.mimeType || '').toLowerCase();
+    if (mime.includes('webm')) return magic === '1a45dfa3';
+    if (mime.includes('ogg')) return magic === '4f676753';
+    return true;
+  }
+
   sendAudio(buffer) {
     if (!buffer || buffer.length === 0) return;
     if (this.isClosing || this.hasFailed) {
       console.warn(
         `[Deepgram] Skipped audio chunk (${buffer.length} bytes) — isClosing=${this.isClosing}, hasFailed=${this.hasFailed}`
+      );
+      return;
+    }
+    if (this.forwardedChunks === 0 && this.pendingChunks.length === 0 && !this._hasExpectedHeader(buffer)) {
+      console.warn(
+        `[Deepgram] Ignored headerless audio chunk (${buffer.length} bytes, magic: ${buffer.subarray(0, 4).toString('hex')}) before ${this.mimeType || 'container'} header`
       );
       return;
     }
