@@ -4,6 +4,7 @@ import { getProviderReadiness } from '../config/env.js';
 import {
   normalizeOutputLanguage,
   normalizeTranscriptLanguage,
+  resolveRecordingLanguageMode,
 } from '../config/languages.js';
 import { DeepgramStreamSession } from '../services/sttService.js';
 import { generateMeetingNotes } from '../services/aiService.js';
@@ -27,6 +28,7 @@ export function mergeTranscriptSegments(existing = [], incoming = []) {
         endSeconds: Number(seg.endSeconds) || 0,
         timestampLabel: seg.timestampLabel || '00:00:00',
         confidence: typeof seg.confidence === 'number' ? seg.confidence : null,
+        language: typeof seg.language === 'string' && seg.language.trim() ? seg.language.trim() : null,
       });
     }
   }
@@ -87,24 +89,35 @@ export function registerRecordingSocket(io) {
           endSeconds: segment.endSeconds,
           timestampLabel: segment.timestampLabel,
           confidence: segment.confidence,
+          language: segment.language || null,
         };
 
         sessionState.segments.push(persistedSegment);
+        if (segment.providerDetectedLanguage) {
+          sessionState.detectedLanguages.add(segment.providerDetectedLanguage);
+        } else if (persistedSegment.language) {
+          sessionState.detectedLanguages.add(persistedSegment.language);
+        }
         socket.emit('transcript-final', persistedSegment);
 
         if (isDatabaseConnected()) {
           try {
+            const updateDoc = {
+              $push: { transcript: persistedSegment },
+              $set: {
+                speakerCount: new Set(sessionState.segments.map((s) => s.speaker)).size,
+              },
+            };
+            const langToAdd = segment.providerDetectedLanguage || persistedSegment.language;
+            if (langToAdd) {
+              updateDoc.$addToSet = { detectedLanguages: langToAdd };
+            }
             await Meeting.updateOne(
               { _id: sessionState.meetingId, ownerId: sessionState.userId },
-              {
-                $push: { transcript: persistedSegment },
-                $set: {
-                  speakerCount: new Set(sessionState.segments.map((s) => s.speaker)).size,
-                },
-              }
+              updateDoc
             );
             console.log(
-              `[Transcript] Segment saved (meeting: ${sessionState.meetingId}, id: ${persistedSegment.segmentId})`
+              `[Transcript] Segment saved (meeting: ${sessionState.meetingId}, id: ${persistedSegment.segmentId}, lang: ${persistedSegment.language || 'n/a'})`
             );
           } catch (dbErr) {
             console.error('[Transcript] Failed to save segment:', dbErr.message);
@@ -150,6 +163,7 @@ export function registerRecordingSocket(io) {
 
         const cleanTxLang = normalizeTranscriptLanguage(transcriptLanguage);
         const cleanOutLang = normalizeOutputLanguage(outputLanguage);
+        const cleanMode = resolveRecordingLanguageMode(cleanTxLang);
 
         let meeting;
         if (meetingId) {
@@ -161,7 +175,10 @@ export function registerRecordingSocket(io) {
           }
           meeting.status = 'recording';
           if (title) meeting.title = title;
-          if (payload.transcriptLanguage) meeting.transcriptLanguage = cleanTxLang;
+          if (payload.transcriptLanguage) {
+            meeting.transcriptLanguage = cleanTxLang;
+            meeting.recordingLanguageMode = cleanMode;
+          }
           if (payload.outputLanguage) meeting.outputLanguage = cleanOutLang;
           await meeting.save();
         } else {
@@ -172,6 +189,7 @@ export function registerRecordingSocket(io) {
               ? audioSource
               : 'microphone',
             transcriptLanguage: cleanTxLang,
+            recordingLanguageMode: cleanMode,
             outputLanguage: cleanOutLang,
             status: 'recording',
             startedAt: new Date(),
@@ -184,7 +202,9 @@ export function registerRecordingSocket(io) {
           userId: socket.user.id,
           mimeType,
           transcriptLanguage: meeting.transcriptLanguage || cleanTxLang,
+          recordingLanguageMode: meeting.recordingLanguageMode || cleanMode,
           outputLanguage: meeting.outputLanguage || cleanOutLang,
+          detectedLanguages: new Set(meeting.detectedLanguages || []),
           segments: [...existingSegments],
           seenSegmentIds: new Set(existingSegments.map((s) => s.segmentId)),
           stt: null,
@@ -203,6 +223,7 @@ export function registerRecordingSocket(io) {
           ok: true,
           meetingId: sessionState.meetingId,
           transcriptLanguage: sessionState.transcriptLanguage,
+          recordingLanguageMode: sessionState.recordingLanguageMode,
           outputLanguage: sessionState.outputLanguage,
           sttConfigured: readiness.sttConfigured,
           sttReady: Boolean(sttInit?.ready),
@@ -223,18 +244,51 @@ export function registerRecordingSocket(io) {
       }
     });
 
-    socket.on('restart-stt-stream', async ({ timeOffsetSeconds = 0, mimeType = '' } = {}, ack) => {
-      const session = activeSessions.get(socket.id);
-      if (!session || session.isStopping) {
-        ack?.({ ok: false, error: 'No active session.' });
-        return;
+    socket.on(
+      'restart-stt-stream',
+      async ({ timeOffsetSeconds = 0, mimeType = '', transcriptLanguage } = {}, ack) => {
+        const session = activeSessions.get(socket.id);
+        if (!session || session.isStopping) {
+          ack?.({ ok: false, error: 'No active session.' });
+          return;
+        }
+        if (transcriptLanguage) {
+          const cleanTxLang = normalizeTranscriptLanguage(transcriptLanguage);
+          const cleanMode = resolveRecordingLanguageMode(cleanTxLang);
+          session.transcriptLanguage = cleanTxLang;
+          session.recordingLanguageMode = cleanMode;
+          if (session.stt) {
+            await session.stt.finishAndClose(2500);
+            session.stt = null;
+          }
+          if (isDatabaseConnected()) {
+            await Meeting.updateOne(
+              { _id: session.meetingId, ownerId: session.userId },
+              {
+                $set: {
+                  transcriptLanguage: cleanTxLang,
+                  recordingLanguageMode: cleanMode,
+                },
+              }
+            );
+          }
+          console.log(
+            `[Recording] Switched transcription language mid-meeting (meeting: ${session.meetingId}, txLang: ${cleanTxLang}, mode: ${cleanMode})`
+          );
+        }
+        const sttInit = await createSttForSession(socket, session, {
+          timeOffsetSeconds: Number(timeOffsetSeconds) || 0,
+          mimeType: mimeType || session.mimeType || '',
+        });
+        ack?.({
+          ok: true,
+          sttReady: Boolean(sttInit?.ready),
+          sttError: sttInit?.message || null,
+          transcriptLanguage: session.transcriptLanguage,
+          recordingLanguageMode: session.recordingLanguageMode,
+        });
       }
-      const sttInit = await createSttForSession(socket, session, {
-        timeOffsetSeconds: Number(timeOffsetSeconds) || 0,
-        mimeType: mimeType || session.mimeType || '',
-      });
-      ack?.({ ok: true, sttReady: Boolean(sttInit?.ready), sttError: sttInit?.message || null });
-    });
+    );
 
     socket.on('audio-chunk', (chunk) => {
       const session = activeSessions.get(socket.id);
@@ -316,24 +370,36 @@ export function registerRecordingSocket(io) {
       }
     });
 
-    socket.on('resume-session', async ({ timeOffsetSeconds = 0, mimeType = '' } = {}, ack) => {
-      const session = activeSessions.get(socket.id);
-      if (!session || session.isStopping) {
-        ack?.({ ok: false, error: 'No active session to resume.' });
-        return;
+    socket.on(
+      'resume-session',
+      async ({ timeOffsetSeconds = 0, mimeType = '', transcriptLanguage } = {}, ack) => {
+        const session = activeSessions.get(socket.id);
+        if (!session || session.isStopping) {
+          ack?.({ ok: false, error: 'No active session to resume.' });
+          return;
+        }
+        const updateSet = { status: 'recording' };
+        if (transcriptLanguage) {
+          const cleanTxLang = normalizeTranscriptLanguage(transcriptLanguage);
+          const cleanMode = resolveRecordingLanguageMode(cleanTxLang);
+          session.transcriptLanguage = cleanTxLang;
+          session.recordingLanguageMode = cleanMode;
+          updateSet.transcriptLanguage = cleanTxLang;
+          updateSet.recordingLanguageMode = cleanMode;
+        }
+        if (isDatabaseConnected()) {
+          await Meeting.updateOne(
+            { _id: session.meetingId, ownerId: session.userId },
+            { $set: updateSet }
+          );
+        }
+        const sttInit = await createSttForSession(socket, session, {
+          timeOffsetSeconds: Number(timeOffsetSeconds) || 0,
+          mimeType: mimeType || session.mimeType || '',
+        });
+        ack?.({ ok: true, sttReady: Boolean(sttInit?.ready), sttError: sttInit?.message || null });
       }
-      if (isDatabaseConnected()) {
-        await Meeting.updateOne(
-          { _id: session.meetingId, ownerId: session.userId },
-          { $set: { status: 'recording' } }
-        );
-      }
-      const sttInit = await createSttForSession(socket, session, {
-        timeOffsetSeconds: Number(timeOffsetSeconds) || 0,
-        mimeType: mimeType || session.mimeType || '',
-      });
-      ack?.({ ok: true, sttReady: Boolean(sttInit?.ready), sttError: sttInit?.message || null });
-    });
+    );
 
     socket.on('stop-session', async (payload = {}, ack) => {
       const session = activeSessions.get(socket.id);
@@ -361,6 +427,7 @@ export function registerRecordingSocket(io) {
         }
         const chunksReceived = session?.chunkCount || 0;
         const forwardedChunks = session?.stt?.forwardedChunks || 0;
+        const sessionDetectedLangs = session ? Array.from(session.detectedLanguages || []) : [];
         activeSessions.delete(socket.id);
 
         if (!isDatabaseConnected()) {
@@ -383,6 +450,14 @@ export function registerRecordingSocket(io) {
           : [];
         const mergedTranscript = mergeTranscriptSegments(meeting.transcript, recovered);
 
+        const combinedDetectedLangs = Array.from(
+          new Set([
+            ...(meeting.detectedLanguages || []),
+            ...sessionDetectedLangs,
+            ...mergedTranscript.map((s) => s.language).filter(Boolean),
+          ])
+        );
+
         meeting.title =
           payload.title && String(payload.title).trim()
             ? String(payload.title).trim().slice(0, 200)
@@ -391,6 +466,7 @@ export function registerRecordingSocket(io) {
           meeting.outputLanguage = normalizeOutputLanguage(payload.outputLanguage);
         }
         meeting.transcript = mergedTranscript;
+        meeting.detectedLanguages = combinedDetectedLangs;
         meeting.durationSeconds = Math.max(
           meeting.durationSeconds || 0,
           Math.round(Number(payload.durationSeconds) || 0)

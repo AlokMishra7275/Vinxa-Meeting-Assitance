@@ -34,10 +34,49 @@ export function extractSpeakerLabel(words = []) {
   return `Speaker ${dominantSpeaker + 1}`;
 }
 
+export function extractProviderLanguage(data, alt) {
+  const channelDetected =
+    typeof data?.channel?.detected_language === 'string' && data.channel.detected_language.trim()
+      ? data.channel.detected_language.trim().toLowerCase()
+      : null;
+  if (channelDetected) return channelDetected;
+
+  if (Array.isArray(alt?.words) && alt.words.length > 0) {
+    const counts = new Map();
+    for (const w of alt.words) {
+      if (typeof w?.language === 'string' && w.language.trim()) {
+        const code = w.language.trim().toLowerCase();
+        counts.set(code, (counts.get(code) || 0) + 1);
+      }
+    }
+    if (counts.size > 0) {
+      let best = null;
+      let max = -1;
+      for (const [code, cnt] of counts.entries()) {
+        if (cnt > max) {
+          max = cnt;
+          best = code;
+        }
+      }
+      if (best) return best;
+    }
+  }
+
+  if (Array.isArray(alt?.languages) && alt.languages.length > 0) {
+    const first = String(alt.languages[0] || '').trim().toLowerCase();
+    if (first) return first;
+  }
+
+  return null;
+}
+
 /**
  * Normalizes a Deepgram Results payload into a Vinxa transcript segment (or null if empty).
  */
-export function parseDeepgramResult(data, { meetingId, timeOffsetSeconds = 0 } = {}) {
+export function parseDeepgramResult(
+  data,
+  { meetingId, timeOffsetSeconds = 0, configuredLanguage = null } = {}
+) {
   if (!data || data.type !== 'Results') {
     return null;
   }
@@ -53,6 +92,13 @@ export function parseDeepgramResult(data, { meetingId, timeOffsetSeconds = 0 } =
   const speaker = extractSpeakerLabel(alt?.words);
   const confidence = typeof alt?.confidence === 'number' ? Number(alt.confidence.toFixed(3)) : null;
 
+  const providerLanguage = extractProviderLanguage(data, alt);
+  const langConfig = configuredLanguage ? resolveDeepgramLanguageConfig(configuredLanguage) : null;
+  // Never guess segment language in multi/auto mode: only store provider-reported code (or explicit single-language stream setting)
+  const language =
+    providerLanguage ||
+    (langConfig && langConfig.recordingMode === 'single' ? langConfig.code : null);
+
   return {
     segmentId: `${meetingId}-${Math.round(start * 1000)}-${Math.round(end * 1000)}-${speaker.replace(/\s+/g, '')}`,
     speaker,
@@ -61,6 +107,8 @@ export function parseDeepgramResult(data, { meetingId, timeOffsetSeconds = 0 } =
     endSeconds: Number(end.toFixed(2)),
     timestampLabel: formatTimestamp(start),
     confidence,
+    language,
+    providerDetectedLanguage: providerLanguage,
     isFinal,
   };
 }
@@ -175,6 +223,7 @@ export class DeepgramStreamSession {
         const segment = parseDeepgramResult(data, {
           meetingId: this.meetingId,
           timeOffsetSeconds: this.timeOffsetSeconds,
+          configuredLanguage: this.language,
         });
         if (!segment) return;
 

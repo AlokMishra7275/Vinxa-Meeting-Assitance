@@ -9,6 +9,7 @@ const transcriptSegmentSchema = new mongoose.Schema(
     endSeconds: { type: Number, default: 0 },
     timestampLabel: { type: String, default: '00:00:00' },
     confidence: { type: Number, min: 0, max: 1, default: null },
+    language: { type: String, default: null },
   },
   { _id: false }
 );
@@ -73,6 +74,15 @@ const meetingSchema = new mongoose.Schema(
       type: String,
       default: 'en',
       trim: true,
+    },
+    recordingLanguageMode: {
+      type: String,
+      enum: ['single', 'auto', 'mixed'],
+      default: 'single',
+    },
+    detectedLanguages: {
+      type: [String],
+      default: [],
     },
     outputLanguage: {
       type: String,

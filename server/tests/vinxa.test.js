@@ -4,6 +4,7 @@ import http from 'node:http';
 import {
   formatTimestamp,
   extractSpeakerLabel,
+  extractProviderLanguage,
   parseDeepgramResult,
   DeepgramStreamSession,
 } from '../src/services/sttService.js';
@@ -20,6 +21,7 @@ import {
 import {
   TRANSCRIPT_LANGUAGES,
   resolveDeepgramLanguageConfig,
+  resolveRecordingLanguageMode,
   resolveAiOutputInstruction,
 } from '../src/config/languages.js';
 import { serializePublicMeeting } from '../src/routes/shareRoutes.js';
@@ -91,6 +93,86 @@ test('sttService formats timestamps and extracts dominant diarized speaker', () 
   assert.equal(resolveDeepgramLanguageConfig('auto').deepgramLanguage, 'multi');
   assert.equal(resolveDeepgramLanguageConfig('ta').deepgramLanguage, 'ta');
   assert.equal(resolveDeepgramLanguageConfig('unknown-xx').deepgramLanguage, 'en');
+
+  assert.equal(resolveRecordingLanguageMode('en'), 'single');
+  assert.equal(resolveRecordingLanguageMode('hi'), 'single');
+  assert.equal(resolveRecordingLanguageMode('hinglish'), 'mixed');
+  assert.equal(resolveRecordingLanguageMode('auto'), 'auto');
+
+  assert.equal(
+    extractProviderLanguage(
+      { channel: { detected_language: 'hi' } },
+      { words: [{ language: 'en' }] }
+    ),
+    'hi'
+  );
+  assert.equal(
+    extractProviderLanguage(
+      { channel: {} },
+      { words: [{ language: 'hi' }, { language: 'hi' }, { language: 'en' }], languages: ['en'] }
+    ),
+    'hi'
+  );
+  assert.equal(extractProviderLanguage({ channel: {} }, { languages: ['bn'] }), 'bn');
+  assert.equal(extractProviderLanguage({ channel: {} }, { words: [] }), null);
+
+  const singleModeSeg = parseDeepgramResult(
+    {
+      type: 'Results',
+      is_final: true,
+      start: 1,
+      duration: 1.5,
+      channel: {
+        alternatives: [{ transcript: 'नमस्ते टीम', confidence: 0.96, words: [{ speaker: 0 }] }],
+      },
+    },
+    { meetingId: 'mtg1', configuredLanguage: 'hi' }
+  );
+  assert.equal(singleModeSeg.language, 'hi');
+  assert.equal(singleModeSeg.providerDetectedLanguage, null);
+
+  const multiWithoutMetaSeg = parseDeepgramResult(
+    {
+      type: 'Results',
+      is_final: true,
+      start: 2,
+      duration: 1.5,
+      channel: {
+        alternatives: [{ transcript: 'नमस्ते टीम', confidence: 0.91, words: [{ speaker: 0 }] }],
+      },
+    },
+    { meetingId: 'mtg1', configuredLanguage: 'hinglish' }
+  );
+  assert.equal(multiWithoutMetaSeg.language, null);
+
+  const multiWithMetaSeg = parseDeepgramResult(
+    {
+      type: 'Results',
+      is_final: true,
+      start: 3,
+      duration: 1.2,
+      channel: {
+        alternatives: [
+          {
+            transcript: 'Backend complete है',
+            confidence: 0.93,
+            languages: ['hi'],
+            words: [{ speaker: 0, language: 'hi' }],
+          },
+        ],
+      },
+    },
+    { meetingId: 'mtg1', configuredLanguage: 'hinglish' }
+  );
+  assert.equal(multiWithMetaSeg.language, 'hi');
+  assert.equal(multiWithMetaSeg.providerDetectedLanguage, 'hi');
+
+  const mergedWithLang = mergeTranscriptSegments(
+    [{ segmentId: 's1', speaker: 'Speaker 1', text: 'नमस्ते', language: 'hi', startSeconds: 1, endSeconds: 2 }],
+    [{ segmentId: 's2', speaker: 'Speaker 1', text: 'Hello', language: 'en', startSeconds: 3, endSeconds: 4 }]
+  );
+  assert.equal(mergedWithLang[0].language, 'hi');
+  assert.equal(mergedWithLang[1].language, 'en');
 
   assert.equal(resolveAiOutputInstruction('same', 'hi').targetCode, 'hi');
   assert.equal(resolveAiOutputInstruction('en', 'hi').targetCode, 'en');

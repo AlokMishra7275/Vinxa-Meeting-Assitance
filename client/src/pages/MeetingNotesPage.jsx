@@ -258,6 +258,18 @@ export function MeetingNotesPage() {
                 lang: formatLanguageDisplay(meeting.transcriptLanguage || 'en'),
               })}
             </span>
+            {meeting.recordingLanguageMode && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/[0.04] border border-white/[0.08] text-slate-300 capitalize">
+                {t('notes.modeBadge', { mode: meeting.recordingLanguageMode })}
+              </span>
+            )}
+            {Array.isArray(meeting.detectedLanguages) && meeting.detectedLanguages.length > 0 && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-500/10 border border-indigo-500/20 text-indigo-200 font-mono text-[11px]">
+                {t('notes.detectedLanguagesBadge', {
+                  langs: meeting.detectedLanguages.map((l) => l.toUpperCase()).join(', '),
+                })}
+              </span>
+            )}
             {(notes.outputLanguage || meeting.outputLanguage) && (
               <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-white/[0.04] border border-white/[0.08] text-slate-300">
                 {t('notes.outputLanguageBadge', {
@@ -757,7 +769,14 @@ export function MeetingNotesPage() {
                     className="p-3 rounded-lg bg-[#090d16] border border-white/[0.05] space-y-1"
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className={`text-xs font-medium ${palette.text}`}>{seg.speaker}</span>
+                      <div className="flex items-center gap-2">
+                        <span className={`text-xs font-medium ${palette.text}`}>{seg.speaker}</span>
+                        {seg.language && (
+                          <span className="px-1.5 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/25 text-[10px] font-mono uppercase text-indigo-300">
+                            {seg.language}
+                          </span>
+                        )}
+                      </div>
                       <span className="text-[11px] font-mono text-slate-500">
                         [{seg.timestampLabel}]
                       </span>

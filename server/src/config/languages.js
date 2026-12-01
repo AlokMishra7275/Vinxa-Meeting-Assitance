@@ -10,6 +10,7 @@ export const TRANSCRIPT_LANGUAGES = [
     code: 'en',
     label: 'English',
     nativeLabel: 'English',
+    recordingMode: 'single',
     deepgramLanguage: 'en',
     deepgramModel: 'nova-3',
     multilingual: false,
@@ -20,6 +21,7 @@ export const TRANSCRIPT_LANGUAGES = [
     code: 'hi',
     label: 'Hindi',
     nativeLabel: 'हिन्दी',
+    recordingMode: 'single',
     deepgramLanguage: 'hi',
     deepgramModel: 'nova-3',
     multilingual: false,
@@ -30,11 +32,12 @@ export const TRANSCRIPT_LANGUAGES = [
     code: 'hinglish',
     label: 'Hinglish (Hindi + English)',
     nativeLabel: 'हिंग्लिश / Hinglish',
+    recordingMode: 'mixed',
     deepgramLanguage: 'multi',
     deepgramModel: 'nova-3',
     multilingual: true,
     supported: true,
-    note: 'Uses Deepgram Nova-3 multilingual code-switching (multi) for mixed Hindi-English speech.',
+    note: 'Mixed-Language Mode: Uses Deepgram Nova-3 multilingual code-switching (multi) for Hindi-English speech without auto-translation.',
     aiLanguageInstruction:
       'Hinglish (natural Hindi-English mix as spoken in Indian workplace conversations, preserving technical terms)',
   },
@@ -42,17 +45,19 @@ export const TRANSCRIPT_LANGUAGES = [
     code: 'auto',
     label: 'Auto Detect (Multilingual)',
     nativeLabel: 'Auto Detect',
+    recordingMode: 'auto',
     deepgramLanguage: 'multi',
     deepgramModel: 'nova-3',
     multilingual: true,
     supported: true,
-    note: 'Uses Deepgram Nova-3 live multilingual mode (multi). Best for English, Hindi, and supported Nova-3 multilingual pairs; select regional Indian languages explicitly for best accuracy.',
+    note: 'Automatic Multilingual Mode: Deepgram does not support detect_language=true for live streaming (batch-only). Uses Nova-3 live multilingual mode (multi), which works best for English, Hindi & supported multilingual pairs; choose regional Indian languages in Single Language mode for highest accuracy.',
     aiLanguageInstruction: 'the primary language used in the transcript',
   },
   {
     code: 'bn',
     label: 'Bengali',
     nativeLabel: 'বাংলা',
+    recordingMode: 'single',
     deepgramLanguage: 'bn',
     deepgramModel: 'nova-3',
     multilingual: false,
@@ -63,6 +68,7 @@ export const TRANSCRIPT_LANGUAGES = [
     code: 'ta',
     label: 'Tamil',
     nativeLabel: 'தமிழ்',
+    recordingMode: 'single',
     deepgramLanguage: 'ta',
     deepgramModel: 'nova-3',
     multilingual: false,
@@ -73,6 +79,7 @@ export const TRANSCRIPT_LANGUAGES = [
     code: 'te',
     label: 'Telugu',
     nativeLabel: 'తెలుగు',
+    recordingMode: 'single',
     deepgramLanguage: 'te',
     deepgramModel: 'nova-3',
     multilingual: false,
@@ -83,6 +90,7 @@ export const TRANSCRIPT_LANGUAGES = [
     code: 'mr',
     label: 'Marathi',
     nativeLabel: 'मराठी',
+    recordingMode: 'single',
     deepgramLanguage: 'mr',
     deepgramModel: 'nova-3',
     multilingual: false,
@@ -93,6 +101,7 @@ export const TRANSCRIPT_LANGUAGES = [
     code: 'gu',
     label: 'Gujarati',
     nativeLabel: 'ગુજરાતી',
+    recordingMode: 'single',
     deepgramLanguage: 'gu',
     deepgramModel: 'nova-3',
     multilingual: false,
@@ -103,6 +112,7 @@ export const TRANSCRIPT_LANGUAGES = [
     code: 'kn',
     label: 'Kannada',
     nativeLabel: 'ಕನ್ನಡ',
+    recordingMode: 'single',
     deepgramLanguage: 'kn',
     deepgramModel: 'nova-3',
     multilingual: false,
@@ -113,6 +123,7 @@ export const TRANSCRIPT_LANGUAGES = [
     code: 'ml',
     label: 'Malayalam',
     nativeLabel: 'മലയാളം',
+    recordingMode: 'single',
     deepgramLanguage: 'ml',
     deepgramModel: 'nova-3',
     multilingual: false,
@@ -123,6 +134,7 @@ export const TRANSCRIPT_LANGUAGES = [
     code: 'pa',
     label: 'Punjabi',
     nativeLabel: 'ਪੰਜਾਬੀ',
+    recordingMode: 'single',
     deepgramLanguage: 'pa',
     deepgramModel: 'nova-3',
     multilingual: false,
@@ -133,6 +145,7 @@ export const TRANSCRIPT_LANGUAGES = [
     code: 'ur',
     label: 'Urdu',
     nativeLabel: 'اردو',
+    recordingMode: 'single',
     deepgramLanguage: 'ur',
     deepgramModel: 'nova-3',
     multilingual: false,
@@ -182,6 +195,10 @@ export function normalizeOutputLanguage(code) {
 export function resolveDeepgramLanguageConfig(code) {
   const normalized = normalizeTranscriptLanguage(code);
   return TRANSCRIPT_LANGUAGE_MAP.get(normalized);
+}
+
+export function resolveRecordingLanguageMode(code) {
+  return resolveDeepgramLanguageConfig(code)?.recordingMode || 'single';
 }
 
 export function resolveAiOutputInstruction(outputLanguage = 'same', transcriptLanguage = 'en') {

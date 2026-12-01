@@ -1,7 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDownCircle, Pause, Play, MessageSquareText } from 'lucide-react';
 import { getSpeakerColor } from '../../utils/formatters.js';
 import { useI18n } from '../../context/I18nContext.jsx';
+
+const normalizeSegLang = (lang) => String(lang || '').trim().toLowerCase();
 
 export function TranscriptFeed({
   segments = [],
@@ -12,7 +14,21 @@ export function TranscriptFeed({
 }) {
   const { t } = useI18n();
   const [autoScroll, setAutoScroll] = useState(defaultAutoScroll);
+  const [languageFilter, setLanguageFilter] = useState('all'); // all | hi | en | other
   const bottomRef = useRef(null);
+
+  const visibleSegments = useMemo(() => {
+    if (languageFilter === 'all') return segments;
+    return segments.filter((seg) => {
+      const code = normalizeSegLang(seg?.language);
+      if (!code) return false;
+      const isHindi = code === 'hi' || code.startsWith('hi-');
+      const isEnglish = code === 'en' || code.startsWith('en-');
+      if (languageFilter === 'hi') return isHindi;
+      if (languageFilter === 'en') return isEnglish;
+      return !isHindi && !isEnglish;
+    });
+  }, [segments, languageFilter]);
 
   useEffect(() => {
     if (autoScroll && bottomRef.current) {
@@ -20,9 +36,16 @@ export function TranscriptFeed({
     }
   }, [segments.length, interimSegment?.text, autoScroll]);
 
+  const filterOptions = [
+    { id: 'all', label: t('record.filterAll') },
+    { id: 'hi', label: t('record.filterHindi') },
+    { id: 'en', label: t('record.filterEnglish') },
+    { id: 'other', label: t('record.filterOther') },
+  ];
+
   return (
     <div className="flex flex-col h-[460px] rounded-xl bg-[#0c111d] border border-white/[0.08] overflow-hidden">
-      <div className="px-4 py-3 border-b border-white/[0.07] flex items-center justify-between bg-[#0e1422]">
+      <div className="px-4 py-3 border-b border-white/[0.07] flex flex-wrap items-center justify-between gap-2 bg-[#0e1422]">
         <div className="flex items-center gap-2">
           <MessageSquareText className="w-4 h-4 text-indigo-400" />
           <h3 className="text-sm font-medium text-white">{t('record.liveTranscription')}</h3>
@@ -31,27 +54,50 @@ export function TranscriptFeed({
           </span>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setAutoScroll((prev) => !prev)}
-          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium border transition-colors ${
-            autoScroll
-              ? 'bg-indigo-500/15 text-indigo-200 border-indigo-500/30'
-              : 'bg-white/[0.04] text-slate-400 border-white/[0.08] hover:text-white'
-          }`}
-        >
-          {autoScroll ? (
-            <>
-              <Pause className="w-3 h-3" />
-              {t('record.autoScrollOn')}
-            </>
-          ) : (
-            <>
-              <Play className="w-3 h-3" />
-              {t('record.autoScrollPaused')}
-            </>
-          )}
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <div
+            role="group"
+            aria-label="Language filter"
+            className="inline-flex items-center rounded-lg bg-[#090d16] border border-white/[0.08] p-0.5"
+          >
+            {filterOptions.map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setLanguageFilter(opt.id)}
+                className={`px-2 py-0.5 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                  languageFilter === opt.id
+                    ? 'bg-indigo-500/25 text-indigo-200 border border-indigo-500/40'
+                    : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setAutoScroll((prev) => !prev)}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium border transition-colors ${
+              autoScroll
+                ? 'bg-indigo-500/15 text-indigo-200 border-indigo-500/30'
+                : 'bg-white/[0.04] text-slate-400 border-white/[0.08] hover:text-white'
+            }`}
+          >
+            {autoScroll ? (
+              <>
+                <Pause className="w-3 h-3" />
+                {t('record.autoScrollOn')}
+              </>
+            ) : (
+              <>
+                <Play className="w-3 h-3" />
+                {t('record.autoScrollPaused')}
+              </>
+            )}
+          </button>
+        </div>
       </div>
 
       <div className="flex-1 overflow-y-auto p-4 space-y-3">
@@ -71,9 +117,13 @@ export function TranscriptFeed({
               {noSpeechYet ? t('record.noSpeechDesc') : t('record.waitingDesc')}
             </p>
           </div>
+        ) : visibleSegments.length === 0 && !interimSegment ? (
+          <div className="h-full flex flex-col items-center justify-center text-center px-6">
+            <p className="text-sm text-slate-400">{t('record.noFilterMatches')}</p>
+          </div>
         ) : (
           <>
-            {segments.map((seg) => {
+            {visibleSegments.map((seg) => {
               const palette = getSpeakerColor(seg.speaker);
               return (
                 <div
@@ -91,6 +141,11 @@ export function TranscriptFeed({
                       <span className="font-mono text-xs text-slate-400">
                         {seg.timestampLabel}
                       </span>
+                      {seg.language && (
+                        <span className="px-1.5 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/25 text-[10px] font-mono uppercase text-indigo-300">
+                          {seg.language}
+                        </span>
+                      )}
                     </div>
 
                     {typeof seg.confidence === 'number' && (
@@ -113,6 +168,11 @@ export function TranscriptFeed({
                   <span className="text-xs font-medium text-indigo-300">
                     {interimSegment.speaker} ({t('record.listeningTag')})
                   </span>
+                  {interimSegment.language && (
+                    <span className="px-1.5 py-0.5 rounded bg-indigo-500/20 border border-indigo-500/30 text-[10px] font-mono uppercase text-indigo-200">
+                      {interimSegment.language}
+                    </span>
+                  )}
                 </div>
                 <p className="text-sm text-indigo-100/80 italic leading-relaxed">
                   {interimSegment.text}

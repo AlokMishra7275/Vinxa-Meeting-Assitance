@@ -479,6 +479,7 @@ export function RecordWorkspacePage() {
       {
         timeOffsetSeconds: elapsedRef.current,
         mimeType: audioEngineRef.current?.mimeType || '',
+        transcriptLanguage,
       },
       (ack) => {
         if (!ack?.ok) {
@@ -534,6 +535,44 @@ export function RecordWorkspacePage() {
       setStatusSynced(RECORDING_STATES.ERROR);
     } else {
       setStatusSynced(RECORDING_STATES.IDLE);
+    }
+  };
+
+  const handleTranscriptLanguageChange = (nextLang) => {
+    if (!nextLang || nextLang === transcriptLanguage) return;
+    setTranscriptLanguage(nextLang);
+    const activeStatus = statusRef.current;
+
+    if (activeStatus === RECORDING_STATES.RECORDING) {
+      const socket = socketRef.current;
+      if (!socket || !socket.connected) {
+        setErrorBanner(t('record.errStreamDisconnectedResume'));
+        return;
+      }
+      isRestartingSttRef.current = true;
+      setSttState({ status: 'connecting', message: t('record.switchingLanguage') });
+      audioEngineRef.current?.haltRecorderForRestart();
+      socket.emit(
+        'restart-stt-stream',
+        {
+          transcriptLanguage: nextLang,
+          timeOffsetSeconds: elapsedRef.current,
+          mimeType: audioEngineRef.current?.mimeType || '',
+        },
+        (ack) => {
+          isRestartingSttRef.current = false;
+          if (ack?.ok) {
+            if (ack?.sttError) {
+              setErrorBanner(ack.sttError);
+            }
+            if (ack?.sttReady && statusRef.current === RECORDING_STATES.RECORDING) {
+              audioEngineRef.current?.restartRecorder(250);
+            }
+          } else {
+            setErrorBanner(ack?.error || t('record.errResumeFailed'));
+          }
+        }
+      );
     }
   };
 
@@ -780,18 +819,31 @@ export function RecordWorkspacePage() {
         {/* Language Configuration Row */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
           <div>
-            <label
-              htmlFor="transcript-language"
-              className="flex items-center gap-1.5 text-xs font-medium text-slate-400 mb-1.5"
-            >
-              <Languages className="w-3.5 h-3.5 text-indigo-400" />
-              {t('record.speechLanguage')}
-            </label>
+            <div className="flex items-center justify-between gap-2 mb-1.5">
+              <label
+                htmlFor="transcript-language"
+                className="flex items-center gap-1.5 text-xs font-medium text-slate-400"
+              >
+                <Languages className="w-3.5 h-3.5 text-indigo-400" />
+                {t('record.speechLanguage')}
+              </label>
+              <span className="px-2 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/25 text-[10px] font-medium text-indigo-200">
+                {selectedTxLangMeta?.recordingMode === 'mixed'
+                  ? t('record.modeMixed')
+                  : selectedTxLangMeta?.recordingMode === 'auto'
+                    ? t('record.modeAuto')
+                    : t('record.modeSingle')}
+              </span>
+            </div>
             <select
               id="transcript-language"
               value={transcriptLanguage}
-              onChange={(e) => setTranscriptLanguage(e.target.value)}
-              disabled={isSessionActive || status === RECORDING_STATES.PROCESSING}
+              onChange={(e) => handleTranscriptLanguageChange(e.target.value)}
+              disabled={
+                status === RECORDING_STATES.REQUESTING_PERMISSION ||
+                status === RECORDING_STATES.STOPPING ||
+                status === RECORDING_STATES.PROCESSING
+              }
               className="w-full px-3.5 py-2.5 rounded-lg bg-[#090d16] border border-white/[0.1] text-sm text-white focus:outline-none focus:border-indigo-500/60 disabled:opacity-60 disabled:cursor-not-allowed"
             >
               {TRANSCRIPT_LANGUAGES.map((lang) => (
@@ -803,6 +855,7 @@ export function RecordWorkspacePage() {
                 </option>
               ))}
             </select>
+            <p className="text-[11px] text-slate-500 mt-1">{t('record.switchLanguageHint')}</p>
           </div>
 
           <div>
