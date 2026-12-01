@@ -59,7 +59,7 @@ export const env = {
   deepgramApiKey: process.env.DEEPGRAM_API_KEY || '',
   aiProvider: (process.env.AI_PROVIDER || 'auto').toLowerCase(),
   geminiApiKey: process.env.GEMINI_API_KEY || '',
-  geminiModel: process.env.GEMINI_MODEL || 'gemini-2.0-flash',
+  geminiModel: process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
   openaiApiKey: process.env.OPENAI_API_KEY || '',
   openaiModel: process.env.OPENAI_MODEL || 'gpt-4o-mini',
 };

@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import mongoose from 'mongoose';
 import { Router } from 'express';
 import { Meeting } from '../models/Meeting.js';
 import { requireAuth } from '../middleware/auth.js';
@@ -83,6 +84,9 @@ router.post('/search', async (req, res) => {
 
 // Get single meeting with full transcript & notes
 router.get('/:id', async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) {
+    return res.status(400).json({ error: 'Invalid meeting ID.' });
+  }
   try {
     const meeting = await Meeting.findOne({ _id: req.params.id, ownerId: req.user.id }).lean();
     if (!meeting) {
@@ -90,12 +94,16 @@ router.get('/:id', async (req, res) => {
     }
     return res.json({ meeting });
   } catch (err) {
-    return res.status(400).json({ error: 'Invalid meeting ID.' });
+    console.error('[Meetings] Get error:', err);
+    return res.status(500).json({ error: 'Failed to load meeting.' });
   }
 });
 
 // Update meeting title or editable notes fields
 router.patch('/:id', async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) {
+    return res.status(400).json({ error: 'Invalid meeting ID.' });
+  }
   try {
     const { title, notes } = req.body || {};
     const meeting = await Meeting.findOne({ _id: req.params.id, ownerId: req.user.id });
@@ -149,6 +157,9 @@ router.patch('/:id', async (req, res) => {
 
 // Regenerate AI notes from saved transcript
 router.post('/:id/regenerate', async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) {
+    return res.status(400).json({ error: 'Invalid meeting ID.' });
+  }
   try {
     const meeting = await Meeting.findOne({ _id: req.params.id, ownerId: req.user.id });
     if (!meeting) {
@@ -158,12 +169,14 @@ router.post('/:id/regenerate', async (req, res) => {
     const generated = await generateMeetingNotes(meeting.transcript || [], meeting.title);
     meeting.notes = generated;
     meeting.status = 'completed';
-    meeting.errorMessage = '';
+    meeting.errorMessage = generated.providerUsed === 'unconfigured'
+      ? 'AI provider API key is not configured on the server.'
+      : '';
     await meeting.save();
 
     return res.json({ meeting });
   } catch (err) {
-    console.error('[Meetings] Regenerate error:', err);
+    console.error('[Meetings] Regenerate error:', err?.message || err);
     return res.status(500).json({ error: `AI regeneration failed: ${err.message}` });
   }
 });

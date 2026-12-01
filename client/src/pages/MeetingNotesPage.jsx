@@ -311,15 +311,44 @@ export function MeetingNotesPage() {
       </div>
 
       {error && (
-        <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/25 text-xs text-rose-200">
-          {error}
+        <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/25 text-xs text-rose-200 flex items-center justify-between gap-3">
+          <span>{error}</span>
+          <button
+            type="button"
+            disabled={regenerating}
+            onClick={handleRegenerate}
+            className="px-3 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-100 font-medium shrink-0 cursor-pointer disabled:opacity-50"
+          >
+            {regenerating ? 'Retrying...' : 'Retry AI'}
+          </button>
         </div>
       )}
 
-      {meeting.status === 'processing' && (
+      {!error && (meeting.errorMessage || notes.providerUsed === 'error') && (
+        <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/25 text-xs text-amber-200 flex items-center justify-between gap-3">
+          <span>
+            {meeting.errorMessage || 'AI summary generation failed previously. You can retry now.'}
+          </span>
+          <button
+            type="button"
+            disabled={regenerating}
+            onClick={handleRegenerate}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-100 font-medium shrink-0 cursor-pointer disabled:opacity-50"
+          >
+            {regenerating ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Sparkles className="w-3.5 h-3.5" />
+            )}
+            {regenerating ? 'Generating...' : 'Regenerate AI Notes'}
+          </button>
+        </div>
+      )}
+
+      {(meeting.status === 'processing' || regenerating) && (
         <div className="p-4 rounded-xl bg-indigo-500/10 border border-indigo-500/25 flex items-center gap-3 text-sm text-indigo-200">
           <Loader2 className="w-4 h-4 animate-spin text-indigo-400" />
-          Vinxa AI is analyzing your transcript and extracting decisions and action items...
+          Vinxa AI is analyzing your transcript and extracting decisions, action items, and deadlines...
         </div>
       )}
 

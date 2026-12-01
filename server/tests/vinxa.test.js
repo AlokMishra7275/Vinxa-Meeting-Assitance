@@ -9,9 +9,11 @@ import {
 } from '../src/services/sttService.js';
 import { mergeTranscriptSegments } from '../src/sockets/recordingSocket.js';
 import {
+  deduplicateTranscriptSegments,
   buildFormattedTranscript,
   buildMeetingExtractionPrompt,
   normalizeExtractedNotes,
+  parseJsonResponse,
   generateMeetingNotes,
   searchMeetingsWithAI,
 } from '../src/services/aiService.js';
@@ -115,6 +117,37 @@ test('aiService strictly normalizes unassigned/unspecified fields without fabric
   assert.equal(normalized.deadlines[0].date, 'Unspecified');
   assert.deepEqual(normalized.participants, ['Speaker 1', 'Speaker 2']);
 
+  const deduped = deduplicateTranscriptSegments([
+    { segmentId: 'dup1', speaker: 'Speaker 1', text: 'First point', timestampLabel: '00:00:01' },
+    { segmentId: 'dup1', speaker: 'Speaker 1', text: 'First point', timestampLabel: '00:00:01' },
+    { text: 'Missing metadata segment' },
+    { text: '   ' },
+  ]);
+  assert.equal(deduped.length, 2);
+  assert.equal(deduped[1].speaker, 'Speaker 1');
+  assert.equal(deduped[1].timestampLabel, '00:00:00');
+
+  const altNormalized = normalizeExtractedNotes(
+    {
+      summary: 'Reviewed backend.',
+      keyDiscussionPoints: ['Backend review tomorrow'],
+      decisions: [],
+      actionItems: [{ task: 'Handle frontend', assignee: null, deadline: null }],
+      deadlines: [{ task: 'Project completion', date: 'Friday', owner: null }],
+    },
+    segments
+  );
+  assert.deepEqual(altNormalized.keyPoints, ['Backend review tomorrow']);
+  assert.equal(altNormalized.actionItems[0].assignee, 'Unassigned');
+  assert.equal(altNormalized.actionItems[0].deadline, 'Unspecified');
+  assert.equal(altNormalized.deadlines[0].item, 'Project completion');
+  assert.equal(altNormalized.deadlines[0].owner, 'Unassigned');
+
+  const parsedWrapped = parseJsonResponse('```json\n{"summary":"ok"}\n```');
+  assert.equal(parsedWrapped.summary, 'ok');
+  assert.throws(() => parseJsonResponse(''), /empty/i);
+  assert.throws(() => parseJsonResponse('not json'), /Invalid JSON/i);
+
   const emptyNotes = await generateMeetingNotes([], 'Empty Call');
   assert.deepEqual(emptyNotes.decisions, []);
   assert.deepEqual(emptyNotes.actionItems, []);
@@ -181,6 +214,11 @@ test('JWT signing/verification and Express health & auth guard', async () => {
 
     const unauthRes = await fetch(`http://127.0.0.1:${port}/api/meetings`);
     assert.equal(unauthRes.status, 401);
+
+    const invalidGetRes = await fetch(`http://127.0.0.1:${port}/api/meetings/not-a-valid-id`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.ok(invalidGetRes.status === 400 || invalidGetRes.status === 401 || invalidGetRes.status === 503);
 
     for (const allowedOrigin of [
       'https://client-three-flame-75.vercel.app',

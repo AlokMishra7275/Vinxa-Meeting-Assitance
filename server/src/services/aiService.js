@@ -2,10 +2,49 @@ import { GoogleGenAI } from '@google/genai';
 import OpenAI from 'openai';
 import { env, getProviderReadiness } from '../config/env.js';
 
+const MAX_TRANSCRIPT_CHARS = 120000;
+const AI_REQUEST_TIMEOUT_MS = 25000;
+
+export function deduplicateTranscriptSegments(transcriptSegments = []) {
+  if (!Array.isArray(transcriptSegments)) return [];
+  const seen = new Set();
+  const deduped = [];
+  for (const seg of transcriptSegments) {
+    const text = typeof seg?.text === 'string' ? seg.text.trim() : '';
+    if (!text) continue;
+    const speaker = seg?.speaker && String(seg.speaker).trim() ? String(seg.speaker).trim() : 'Speaker 1';
+    const timestamp =
+      seg?.timestampLabel && String(seg.timestampLabel).trim()
+        ? String(seg.timestampLabel).trim()
+        : '';
+    const key = seg?.segmentId ? String(seg.segmentId) : `${speaker}|${timestamp}|${text}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    deduped.push({
+      ...seg,
+      speaker,
+      timestampLabel: timestamp || '00:00:00',
+      text,
+    });
+  }
+  return deduped;
+}
+
 export function buildFormattedTranscript(transcriptSegments = []) {
-  return transcriptSegments
-    .map((seg) => `[${seg.timestampLabel || '00:00:00'}] ${seg.speaker || 'Speaker 1'}: ${seg.text}`)
-    .join('\n');
+  const cleanSegments = deduplicateTranscriptSegments(transcriptSegments);
+  if (cleanSegments.length === 0) return '';
+
+  const lines = cleanSegments.map(
+    (seg) => `[${seg.timestampLabel || '00:00:00'}] ${seg.speaker || 'Speaker 1'}: ${seg.text}`
+  );
+  const full = lines.join('\n');
+  if (full.length <= MAX_TRANSCRIPT_CHARS) {
+    return full;
+  }
+
+  const headBudget = Math.floor(MAX_TRANSCRIPT_CHARS * 0.7);
+  const tailBudget = MAX_TRANSCRIPT_CHARS - headBudget;
+  return `${full.slice(0, headBudget)}\n\n[... middle transcript omitted for length ...]\n\n${full.slice(-tailBudget)}`;
 }
 
 export function buildMeetingExtractionPrompt(title, formattedTranscript) {
@@ -14,10 +53,11 @@ export function buildMeetingExtractionPrompt(title, formattedTranscript) {
 CRITICAL GROUNDING RULES:
 1. Only include facts, decisions, action items, deadlines, and participants explicitly supported by the transcript.
 2. NEVER invent decisions, speakers, task owners, or deadlines that are absent from the transcript.
-3. If an action item's owner is unclear or not mentioned, set "assignee" to "Unassigned".
-4. If a deadline is not mentioned, set "deadline" to "Unspecified".
+3. If an action item's owner is unclear or not mentioned, set "assignee" to "Unassigned" (or null).
+4. If a deadline is not mentioned, set "deadline" to "Unspecified" (or null).
 5. If no decisions were made, return an empty array for "decisions".
 6. If no deadlines were stated, return an empty array for "deadlines".
+7. Return ONLY raw valid JSON with NO markdown code fences or commentary.
 
 Meeting Title: ${title || 'Untitled Meeting'}
 
@@ -57,95 +97,161 @@ Return ONLY valid JSON matching this exact structure:
 For "highlights.category", use only one of: "decision", "action", "key_point", "question".`;
 }
 
+function cleanOptionalLabel(value, fallback) {
+  if (value === null || value === undefined) return fallback;
+  const trimmed = String(value).trim();
+  if (!trimmed || trimmed.toLowerCase() === 'null' || trimmed.toLowerCase() === 'none') {
+    return fallback;
+  }
+  return trimmed;
+}
+
 export function normalizeExtractedNotes(parsed, transcriptSegments = []) {
   const uniqueSpeakers = [
     ...new Set(transcriptSegments.map((s) => s.speaker).filter(Boolean)),
   ];
 
   const validCategories = new Set(['decision', 'action', 'key_point', 'question']);
+  const rawKeyPoints = Array.isArray(parsed?.keyPoints)
+    ? parsed.keyPoints
+    : Array.isArray(parsed?.keyDiscussionPoints)
+      ? parsed.keyDiscussionPoints
+      : [];
 
   return {
     summary: typeof parsed?.summary === 'string' && parsed.summary.trim()
       ? parsed.summary.trim()
       : 'No summary available from the recorded transcript.',
-    keyPoints: Array.isArray(parsed?.keyPoints)
-      ? parsed.keyPoints.map((x) => String(x).trim()).filter(Boolean)
-      : [],
+    keyPoints: rawKeyPoints.map((x) => String(x || '').trim()).filter(Boolean),
     decisions: Array.isArray(parsed?.decisions)
-      ? parsed.decisions.map((x) => String(x).trim()).filter(Boolean)
+      ? parsed.decisions.map((x) => String(x || '').trim()).filter(Boolean)
       : [],
     actionItems: Array.isArray(parsed?.actionItems)
       ? parsed.actionItems
-          .filter((a) => a && typeof a.task === 'string' && a.task.trim())
+          .filter((a) => a && typeof (a.task || a.item) === 'string' && (a.task || a.item).trim())
           .map((a) => ({
-            task: a.task.trim(),
-            assignee: a.assignee && String(a.assignee).trim() ? String(a.assignee).trim() : 'Unassigned',
-            deadline: a.deadline && String(a.deadline).trim() ? String(a.deadline).trim() : 'Unspecified',
+            task: String(a.task || a.item).trim(),
+            assignee: cleanOptionalLabel(a.assignee, 'Unassigned'),
+            deadline: cleanOptionalLabel(a.deadline, 'Unspecified'),
             status: ['pending', 'in_progress', 'completed'].includes(a.status) ? a.status : 'pending',
           }))
       : [],
     deadlines: Array.isArray(parsed?.deadlines)
       ? parsed.deadlines
-          .filter((d) => d && typeof d.item === 'string' && d.item.trim())
+          .filter((d) => d && typeof (d.item || d.task) === 'string' && (d.item || d.task).trim())
           .map((d) => ({
-            item: d.item.trim(),
-            date: d.date && String(d.date).trim() ? String(d.date).trim() : 'Unspecified',
-            owner: d.owner && String(d.owner).trim() ? String(d.owner).trim() : 'Unassigned',
+            item: String(d.item || d.task).trim(),
+            date: cleanOptionalLabel(d.date, 'Unspecified'),
+            owner: cleanOptionalLabel(d.owner, 'Unassigned'),
           }))
       : [],
     participants:
       Array.isArray(parsed?.participants) && parsed.participants.length > 0
-        ? parsed.participants.map((p) => String(p).trim()).filter(Boolean)
+        ? parsed.participants.map((p) => String(p || '').trim()).filter(Boolean)
         : uniqueSpeakers,
     highlights: Array.isArray(parsed?.highlights)
       ? parsed.highlights
           .filter((h) => h && typeof h.text === 'string' && h.text.trim())
           .map((h) => ({
-            speaker: h.speaker && String(h.speaker).trim() ? String(h.speaker).trim() : 'Speaker 1',
+            speaker: cleanOptionalLabel(h.speaker, 'Speaker 1'),
             text: h.text.trim(),
-            timestampLabel: h.timestampLabel && String(h.timestampLabel).trim() ? String(h.timestampLabel).trim() : '00:00:00',
+            timestampLabel: cleanOptionalLabel(h.timestampLabel, '00:00:00'),
             category: validCategories.has(h.category) ? h.category : 'key_point',
           }))
       : [],
   };
 }
 
-function parseJsonResponse(rawText) {
+export function parseJsonResponse(rawText) {
   const cleaned = String(rawText || '')
     .trim()
     .replace(/^```json\s*/i, '')
     .replace(/^```\s*/i, '')
     .replace(/```\s*$/i, '')
     .trim();
-  return JSON.parse(cleaned);
+
+  if (!cleaned) {
+    throw new Error('AI provider returned an empty response.');
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch (err) {
+    const firstBrace = cleaned.indexOf('{');
+    const lastBrace = cleaned.lastIndexOf('}');
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      parsed = JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
+    } else {
+      throw new Error(`Invalid JSON from AI provider: ${err.message}`);
+    }
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('AI provider response must be a JSON object.');
+  }
+  return parsed;
+}
+
+function summarizeProviderError(err) {
+  const msg = String(err?.message || err || 'Unknown AI error');
+  return msg.length > 240 ? `${msg.slice(0, 240)}...` : msg;
+}
+
+function withTimeout(promise, ms, label) {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) =>
+      setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms.`)), ms)
+    ),
+  ]);
 }
 
 async function callGeminiWithFallback(prompt) {
+  if (!env.geminiApiKey) {
+    throw new Error('GEMINI_API_KEY is not configured on the server.');
+  }
+
   const ai = new GoogleGenAI({ apiKey: env.geminiApiKey });
   const candidates = [
     ...new Set([
       env.geminiModel,
-      'gemini-2.0-flash',
-      'gemini-2.0-flash-lite',
-      'gemini-1.5-flash',
-      'gemini-1.5-flash-8b',
-      'gemini-flash-latest',
+      'gemini-3.5-flash-lite',
+      'gemini-3.1-flash-lite',
+      'gemini-flash-lite-latest',
+      'gemini-3-flash-preview',
+      'gemini-3.8-flash',
+      'gemini-3.7-flash',
+      'gemini-3.5-flash',
     ].filter(Boolean)),
   ];
 
   let lastError = null;
   for (const model of candidates) {
     try {
-      const response = await ai.models.generateContent({
-        model,
-        contents: prompt,
-        config: {
-          temperature: 0.1,
-          responseMimeType: 'application/json',
-        },
-      });
+      const response = await withTimeout(
+        ai.models.generateContent({
+          model,
+          contents: prompt,
+          config: {
+            temperature: 0.1,
+            responseMimeType: 'application/json',
+          },
+        }),
+        AI_REQUEST_TIMEOUT_MS,
+        `Gemini (${model})`
+      );
+
+      if (!response?.text || !String(response.text).trim()) {
+        throw new Error(`Gemini (${model}) returned an empty response.`);
+      }
+
+      console.log(`[AI] Meeting notes generated via gemini:${model}`);
       return { text: response.text, providerUsed: `gemini:${model}` };
     } catch (err) {
+      console.warn(
+        `[AI] Gemini model ${model} failed (${err?.status || 'err'}): ${summarizeProviderError(err)}`
+      );
       lastError = err;
     }
   }
@@ -154,18 +260,22 @@ async function callGeminiWithFallback(prompt) {
 
 async function callOpenAI(prompt) {
   const openai = new OpenAI({ apiKey: env.openaiApiKey });
-  const completion = await openai.chat.completions.create({
-    model: env.openaiModel,
-    temperature: 0.1,
-    response_format: { type: 'json_object' },
-    messages: [
-      {
-        role: 'system',
-        content: 'You extract strictly grounded meeting intelligence in valid JSON.',
-      },
-      { role: 'user', content: prompt },
-    ],
-  });
+  const completion = await withTimeout(
+    openai.chat.completions.create({
+      model: env.openaiModel,
+      temperature: 0.1,
+      response_format: { type: 'json_object' },
+      messages: [
+        {
+          role: 'system',
+          content: 'You extract strictly grounded meeting intelligence in valid JSON.',
+        },
+        { role: 'user', content: prompt },
+      ],
+    }),
+    AI_REQUEST_TIMEOUT_MS,
+    `OpenAI (${env.openaiModel})`
+  );
   return {
     text: completion.choices?.[0]?.message?.content || '{}',
     providerUsed: `openai:${env.openaiModel}`,
@@ -183,7 +293,13 @@ async function callConfiguredModel(prompt) {
       return await callGeminiWithFallback(prompt);
     } catch (geminiErr) {
       if (env.aiProvider === 'auto' && env.openaiApiKey) {
-        return await callOpenAI(prompt);
+        try {
+          return await callOpenAI(prompt);
+        } catch (openaiErr) {
+          throw new Error(
+            `Gemini failed (${summarizeProviderError(geminiErr)}); OpenAI fallback failed (${summarizeProviderError(openaiErr)})`
+          );
+        }
       }
       throw geminiErr;
     }
@@ -193,16 +309,23 @@ async function callConfiguredModel(prompt) {
     return await callOpenAI(prompt);
   } catch (openaiErr) {
     if (env.aiProvider === 'auto' && env.geminiApiKey) {
-      return await callGeminiWithFallback(prompt);
+      try {
+        return await callGeminiWithFallback(prompt);
+      } catch (geminiErr) {
+        throw new Error(
+          `OpenAI failed (${summarizeProviderError(openaiErr)}); Gemini fallback failed (${summarizeProviderError(geminiErr)})`
+        );
+      }
     }
     throw openaiErr;
   }
 }
 
 export async function generateMeetingNotes(transcriptSegments = [], meetingTitle = 'Untitled Meeting') {
-  const uniqueSpeakers = [...new Set(transcriptSegments.map((s) => s.speaker).filter(Boolean))];
+  const cleanSegments = deduplicateTranscriptSegments(transcriptSegments);
+  const uniqueSpeakers = [...new Set(cleanSegments.map((s) => s.speaker).filter(Boolean))];
 
-  if (!transcriptSegments || transcriptSegments.length === 0) {
+  if (cleanSegments.length === 0) {
     return {
       summary: 'No speech transcript was captured for this meeting.',
       keyPoints: [],
@@ -216,13 +339,13 @@ export async function generateMeetingNotes(transcriptSegments = [], meetingTitle
     };
   }
 
-  const formattedTranscript = buildFormattedTranscript(transcriptSegments);
+  const formattedTranscript = buildFormattedTranscript(cleanSegments);
   const prompt = buildMeetingExtractionPrompt(meetingTitle, formattedTranscript);
 
   try {
     const { text, providerUsed } = await callConfiguredModel(prompt);
     const parsed = parseJsonResponse(text);
-    const normalized = normalizeExtractedNotes(parsed, transcriptSegments);
+    const normalized = normalizeExtractedNotes(parsed, cleanSegments);
     return {
       ...normalized,
       generatedAt: new Date(),
