@@ -6,6 +6,8 @@ export function TranscriptFeed({
   segments = [],
   interimSegment = null,
   defaultAutoScroll = true,
+  isRecording = false,
+  noSpeechYet = false,
 }) {
   const [autoScroll, setAutoScroll] = useState(defaultAutoScroll);
   const bottomRef = useRef(null);
@@ -54,10 +56,17 @@ export function TranscriptFeed({
             <div className="w-10 h-10 rounded-full bg-white/[0.04] border border-white/[0.07] flex items-center justify-center mb-3">
               <ArrowDownCircle className="w-5 h-5 text-slate-500" />
             </div>
-            <p className="text-sm font-medium text-slate-300">Waiting for speech</p>
+            <p className="text-sm font-medium text-slate-300">
+              {noSpeechYet
+                ? 'No speech detected yet'
+                : isRecording
+                  ? 'Listening for speech...'
+                  : 'Waiting for speech'}
+            </p>
             <p className="text-xs text-slate-500 mt-1 max-w-sm">
-              Start recording and speak into your microphone or shared browser tab. Speaker-labeled
-              transcript entries will appear here in real time.
+              {noSpeechYet
+                ? 'Audio stream is active, but no words have been recognized yet. Make sure your microphone or shared tab is unmuted and speak clearly.'
+                : 'Start recording and speak into your microphone or shared browser tab. Speaker-labeled transcript entries will appear here in real time.'}
             </p>
           </div>
         ) : (
@@ -71,14 +80,14 @@ export function TranscriptFeed({
                 >
                   <div className="flex items-center justify-between gap-2 mb-1.5">
                     <div className="flex items-center gap-2">
-                      <span className="font-mono text-xs text-slate-400">
-                        [{seg.timestampLabel}]
-                      </span>
                       <span
                         className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-xs font-medium border ${palette.bg} ${palette.text} ${palette.border}`}
                       >
                         <span className={`w-1.5 h-1.5 rounded-full ${palette.dot}`} />
                         {seg.speaker}
+                      </span>
+                      <span className="font-mono text-xs text-slate-400">
+                        {seg.timestampLabel}
                       </span>
                     </div>
 
@@ -88,7 +97,7 @@ export function TranscriptFeed({
                       </span>
                     )}
                   </div>
-                  <p className="text-sm text-slate-200 leading-relaxed">&ldquo;{seg.text}&rdquo;</p>
+                  <p className="text-sm text-slate-200 leading-relaxed">{seg.text}</p>
                 </div>
               );
             })}

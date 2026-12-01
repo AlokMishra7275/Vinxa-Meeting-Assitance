@@ -30,7 +30,6 @@ export function getSupportedMimeType() {
     'audio/webm;codecs=opus',
     'audio/webm',
     'audio/ogg;codecs=opus',
-    'audio/mp4',
   ];
   for (const type of candidates) {
     if (MediaRecorder.isTypeSupported(type)) {
@@ -44,11 +43,11 @@ function mapMediaError(err, sourceType) {
   const name = err?.name || '';
   if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
     return sourceType === 'tab'
-      ? 'Screen/tab sharing permission was denied or cancelled. Please allow sharing and enable "Share tab audio".'
-      : 'Microphone permission was denied. Please allow microphone access in your browser address bar.';
+      ? 'Browser tab audio is unavailable: screen/tab sharing permission was denied or cancelled.'
+      : 'Microphone permission denied. Please allow microphone access in your browser address bar.';
   }
   if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
-    return 'No microphone device was detected on your system. Connect a microphone and try again.';
+    return 'No microphone detected on your system. Connect a microphone and try again.';
   }
   if (name === 'NotReadableError' || name === 'TrackStartError') {
     return 'Your audio device is currently busy or unavailable to the browser.';
@@ -72,7 +71,8 @@ export class VinxaAudioEngine {
     this.onExternalStop = null;
     this.onError = null;
     this.isActive = false;
-    this.pendingChunkReads = new Set();
+    this.chunkCount = 0;
+    this.chunkReadQueue = Promise.resolve();
   }
 
   /**
@@ -86,6 +86,12 @@ export class VinxaAudioEngine {
     if (!support.supported) {
       throw new Error(
         'Your browser does not support required MediaRecorder / Web Audio APIs. Please use desktop Google Chrome or Microsoft Edge.'
+      );
+    }
+
+    if (!this.mimeType) {
+      throw new Error(
+        'This browser does not support WebM/Opus or Ogg/Opus audio encoding required for live transcription. Please use desktop Google Chrome or Microsoft Edge.'
       );
     }
 
@@ -168,12 +174,11 @@ export class VinxaAudioEngine {
     }
 
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    this.audioContext = new AudioCtx({ sampleRate: 48000 });
+    this.audioContext = new AudioCtx();
     if (this.audioContext.state === 'suspended') {
       await this.audioContext.resume();
     }
 
-    const destination = this.audioContext.createMediaStreamDestination();
     this.analyser = this.audioContext.createAnalyser();
     this.analyser.fftSize = 128;
     this.analyser.smoothingTimeConstant = 0.78;
@@ -192,16 +197,30 @@ export class VinxaAudioEngine {
     }
 
     gainNode.connect(this.analyser);
-    gainNode.connect(destination);
 
-    this.mixedStream = destination.stream;
-    const mixedAudioTracks = this.mixedStream.getAudioTracks().filter((t) => t.readyState === 'live');
-    if (mixedAudioTracks.length === 0) {
-      await this.releaseAll();
-      throw new Error('Failed to initialize mixed audio output stream.');
+    // Record native stream directly for single-source capture; mix via MediaStreamDestination only for combined
+    if (source === 'microphone') {
+      this.mixedStream = this.micStream;
+    } else if (source === 'tab') {
+      this.mixedStream = this.tabStream;
+    } else {
+      const destination = this.audioContext.createMediaStreamDestination();
+      gainNode.connect(destination);
+      this.mixedStream = destination.stream;
     }
 
-    console.info('[Audio] Audio stream initialized');
+    const recordAudioTracks = this.mixedStream.getAudioTracks().filter((t) => t.readyState === 'live');
+    if (recordAudioTracks.length === 0) {
+      await this.releaseAll();
+      throw new Error('Failed to initialize audio output stream.');
+    }
+
+    const trackSummary = recordAudioTracks
+      .map((t) => `${t.readyState}${t.muted ? '/muted' : '/unmuted'}`)
+      .join(', ');
+    console.info(
+      `[Audio] Audio stream initialized (source: ${source}, tracks: ${recordAudioTracks.length} [${trackSummary}], mimeType: ${this.mimeType}, sampleRate: ${this.audioContext.sampleRate})`
+    );
 
     return {
       micConnected: Boolean(this.micStream && this.micStream.getAudioTracks().some((t) => t.readyState === 'live')),
@@ -224,30 +243,39 @@ export class VinxaAudioEngine {
     this.isActive = true;
 
     this._createAndStartMediaRecorder(timesliceMs);
-    console.info('[Recording] Recording started');
   }
 
   _createAndStartMediaRecorder(timesliceMs = 250) {
     if (!this.mixedStream) return;
 
+    this.chunkCount = 0;
+    this.chunkReadQueue = Promise.resolve();
+
     const options = this.mimeType ? { mimeType: this.mimeType } : undefined;
     const recorder = new MediaRecorder(this.mixedStream, options);
+    const activeMime = recorder.mimeType || this.mimeType || 'browser-default';
+    this.mimeType = activeMime;
 
     recorder.ondataavailable = (event) => {
-      if (event.data && event.data.size > 0 && this.onChunk) {
-        const readPromise = event.data
-          .arrayBuffer()
-          .then((arrayBuffer) => {
-            this.onChunk?.(arrayBuffer);
-          })
-          .catch((err) => {
-            this.onError?.(err?.message || 'Failed to read audio chunk.');
-          })
-          .finally(() => {
-            this.pendingChunkReads.delete(readPromise);
-          });
-        this.pendingChunkReads.add(readPromise);
+      if (!event.data || event.data.size === 0 || !this.onChunk) {
+        return;
       }
+      const blob = event.data;
+      this.chunkReadQueue = this.chunkReadQueue
+        .then(async () => {
+          const arrayBuffer = await blob.arrayBuffer();
+          if (!arrayBuffer || arrayBuffer.byteLength === 0) return;
+          this.chunkCount += 1;
+          if (this.chunkCount === 1 || this.chunkCount % 20 === 0) {
+            console.info(
+              `[Audio] Audio chunk generated (#${this.chunkCount}, ${arrayBuffer.byteLength} bytes)`
+            );
+          }
+          this.onChunk?.(arrayBuffer);
+        })
+        .catch((err) => {
+          this.onError?.(err?.message || 'Failed to read audio chunk.');
+        });
     };
 
     recorder.onerror = (event) => {
@@ -256,6 +284,9 @@ export class VinxaAudioEngine {
 
     recorder.start(timesliceMs);
     this.mediaRecorder = recorder;
+    console.info(
+      `[Recording] MediaRecorder started (mimeType: ${activeMime}, timeslice: ${timesliceMs}ms)`
+    );
   }
 
   restartRecorder(timesliceMs = 250) {
@@ -322,9 +353,7 @@ export class VinxaAudioEngine {
       });
     }
 
-    if (this.pendingChunkReads.size > 0) {
-      await Promise.allSettled(Array.from(this.pendingChunkReads));
-    }
+    await this.chunkReadQueue;
 
     if (wasActive) {
       console.info('[Recording] Recording stopped');

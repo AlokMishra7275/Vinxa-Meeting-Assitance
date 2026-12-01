@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { formatTimestamp, extractSpeakerLabel } from '../src/services/sttService.js';
+import { formatTimestamp, extractSpeakerLabel, parseDeepgramResult } from '../src/services/sttService.js';
+import { mergeTranscriptSegments } from '../src/sockets/recordingSocket.js';
 import {
   buildFormattedTranscript,
   buildMeetingExtractionPrompt,
@@ -23,6 +24,49 @@ test('sttService formats timestamps and extracts dominant diarized speaker', () 
     extractSpeakerLabel([{ speaker: 1 }, { speaker: 1 }, { speaker: 0 }]),
     'Speaker 2'
   );
+
+  const interim = parseDeepgramResult(
+    {
+      type: 'Results',
+      is_final: false,
+      start: 2.5,
+      duration: 1.2,
+      channel: {
+        alternatives: [
+          {
+            transcript: 'Hello everyone',
+            confidence: 0.9421,
+            words: [{ speaker: 0 }, { speaker: 0 }],
+          },
+        ],
+      },
+    },
+    { meetingId: 'mtg1', timeOffsetSeconds: 1 }
+  );
+  assert.equal(interim.isFinal, false);
+  assert.equal(interim.speaker, 'Speaker 1');
+  assert.equal(interim.timestampLabel, '00:00:03');
+  assert.equal(interim.text, 'Hello everyone');
+
+  const empty = parseDeepgramResult(
+    {
+      type: 'Results',
+      is_final: true,
+      channel: { alternatives: [{ transcript: '   ' }] },
+    },
+    { meetingId: 'mtg1' }
+  );
+  assert.equal(empty, null);
+
+  const merged = mergeTranscriptSegments(
+    [{ segmentId: 's2', speaker: 'Speaker 2', text: 'Second', startSeconds: 5, endSeconds: 7 }],
+    [
+      { segmentId: 's1', speaker: 'Speaker 1', text: 'First', startSeconds: 1, endSeconds: 3 },
+      { segmentId: 's2', speaker: 'Speaker 2', text: 'Second', startSeconds: 5, endSeconds: 7 },
+    ]
+  );
+  assert.equal(merged.length, 2);
+  assert.equal(merged[0].segmentId, 's1');
 });
 
 test('aiService strictly normalizes unassigned/unspecified fields without fabrication', async () => {
@@ -128,6 +172,41 @@ test('JWT signing/verification and Express health & auth guard', async () => {
 
     const unauthRes = await fetch(`http://127.0.0.1:${port}/api/meetings`);
     assert.equal(unauthRes.status, 401);
+
+    for (const allowedOrigin of [
+      'https://client-three-flame-75.vercel.app',
+      'http://localhost:5173',
+    ]) {
+      for (const path of ['/api/auth/login', '/api/auth/register']) {
+        const preflightRes = await fetch(`http://127.0.0.1:${port}${path}`, {
+          method: 'OPTIONS',
+          headers: {
+            Origin: allowedOrigin,
+            'Access-Control-Request-Method': 'POST',
+            'Access-Control-Request-Headers': 'Content-Type, Authorization',
+          },
+        });
+        assert.equal(preflightRes.status, 204);
+        assert.equal(preflightRes.headers.get('access-control-allow-origin'), allowedOrigin);
+        assert.equal(preflightRes.headers.get('access-control-allow-credentials'), 'true');
+        const allowMethods = preflightRes.headers.get('access-control-allow-methods') || '';
+        for (const method of ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']) {
+          assert.match(allowMethods, new RegExp(method));
+        }
+        const allowHeaders = preflightRes.headers.get('access-control-allow-headers') || '';
+        assert.match(allowHeaders, /Content-Type/i);
+        assert.match(allowHeaders, /Authorization/i);
+      }
+    }
+
+    const blockedPreflight = await fetch(`http://127.0.0.1:${port}/api/auth/login`, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: 'https://untrusted-site.example.com',
+        'Access-Control-Request-Method': 'POST',
+      },
+    });
+    assert.equal(blockedPreflight.headers.get('access-control-allow-origin'), null);
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

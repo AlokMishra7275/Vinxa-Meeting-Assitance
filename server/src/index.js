@@ -13,14 +13,40 @@ import meetingRoutes from './routes/meetingRoutes.js';
 import shareRoutes from './routes/shareRoutes.js';
 import healthRoutes from './routes/healthRoutes.js';
 
+const allowedOriginSet = new Set(env.clientOrigins);
+
+/**
+ * Shared CORS options for Express HTTP routes and Socket.IO handshake.
+ * Rejects wildcard origins cleanly when credentials are enabled.
+ */
+export const corsOptions = {
+  origin(origin, callback) {
+    if (!origin) {
+      return callback(null, true);
+    }
+    const normalized = origin.trim().replace(/\/+$/, '');
+    if (allowedOriginSet.has(normalized)) {
+      return callback(null, true);
+    }
+    return callback(null, false);
+  },
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization'],
+  credentials: true,
+  optionsSuccessStatus: 204,
+};
+
 export function createApp() {
   const app = express();
 
-  app.use(helmet());
+  app.set('trust proxy', 1);
+
+  app.use(cors(corsOptions));
+  app.options('*', cors(corsOptions));
+
   app.use(
-    cors({
-      origin: env.clientOrigins,
-      credentials: true,
+    helmet({
+      crossOriginResourcePolicy: { policy: 'cross-origin' },
     })
   );
   app.use(express.json({ limit: '2mb' }));
@@ -30,6 +56,7 @@ export function createApp() {
     max: 120,
     standardHeaders: true,
     legacyHeaders: false,
+    skip: (req) => req.method === 'OPTIONS',
   });
   app.use('/api', apiLimiter);
 
@@ -40,6 +67,12 @@ export function createApp() {
 
   app.use((req, res) => {
     res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  app.use((err, _req, res, _next) => {
+    console.error('[Server] Request error:', err.message);
+    if (res.headersSent) return;
+    res.status(err.status || 500).json({ error: err.message || 'Internal server error.' });
   });
 
   return app;
@@ -53,7 +86,9 @@ async function startServer() {
 
   const io = new SocketIOServer(server, {
     cors: {
-      origin: env.clientOrigins,
+      origin: corsOptions.origin,
+      methods: ['GET', 'POST', 'OPTIONS'],
+      allowedHeaders: ['Content-Type', 'Authorization'],
       credentials: true,
     },
     maxHttpBufferSize: 5 * 1024 * 1024,

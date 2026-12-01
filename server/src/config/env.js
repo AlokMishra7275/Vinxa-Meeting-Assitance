@@ -29,10 +29,25 @@ if (loadedEnvPath) {
   console.warn('[ENV] Warning: No .env file found and required variables are not set. Tried:', envCandidates);
 }
 
-const rawOrigins = (process.env.CLIENT_URL || 'http://localhost:5173')
-  .split(',')
-  .map((s) => s.trim())
-  .filter(Boolean);
+const DEFAULT_ALLOWED_ORIGINS = [
+  'https://client-three-flame-75.vercel.app',
+  'http://localhost:5173',
+];
+
+function normalizeOrigin(value) {
+  return String(value || '')
+    .trim()
+    .replace(/\/+$/, '');
+}
+
+const configuredOrigins = [
+  ...(process.env.CLIENT_URL || '').split(','),
+  ...(process.env.CORS_ORIGIN || '').split(','),
+]
+  .map(normalizeOrigin)
+  .filter((origin) => origin && origin !== '*');
+
+const rawOrigins = [...new Set([...DEFAULT_ALLOWED_ORIGINS, ...configuredOrigins])];
 
 export const env = {
   port: Number(process.env.PORT) || 5000,

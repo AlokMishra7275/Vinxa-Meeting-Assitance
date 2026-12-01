@@ -53,7 +53,7 @@ export function parseDeepgramResult(data, { meetingId, timeOffsetSeconds = 0 } =
   const confidence = typeof alt?.confidence === 'number' ? Number(alt.confidence.toFixed(3)) : null;
 
   return {
-    segmentId: `${meetingId}-${Math.round(start * 1000)}-${speaker.replace(/\s+/g, '')}`,
+    segmentId: `${meetingId}-${Math.round(start * 1000)}-${Math.round(end * 1000)}-${speaker.replace(/\s+/g, '')}`,
     speaker,
     text,
     startSeconds: Number(start.toFixed(2)),
@@ -65,12 +65,13 @@ export function parseDeepgramResult(data, { meetingId, timeOffsetSeconds = 0 } =
 }
 
 /**
- * Real-time Deepgram streaming WebSocket session for containerized WebM/Opus audio chunks.
+ * Real-time Deepgram streaming WebSocket session for containerized WebM/Opus or Ogg/Opus audio chunks.
  */
 export class DeepgramStreamSession {
-  constructor({ meetingId, timeOffsetSeconds = 0, onTranscript, onStatus, onError }) {
+  constructor({ meetingId, timeOffsetSeconds = 0, mimeType = '', onTranscript, onStatus, onError }) {
     this.meetingId = meetingId;
     this.timeOffsetSeconds = timeOffsetSeconds;
+    this.mimeType = mimeType;
     this.onTranscript = onTranscript;
     this.onStatus = onStatus;
     this.onError = onError;
@@ -78,20 +79,41 @@ export class DeepgramStreamSession {
     this.keepAliveTimer = null;
     this.isClosing = false;
     this.isReady = false;
+    this.hasFailed = false;
     this.pendingChunks = [];
+    this.forwardedChunks = 0;
+    this.forwardedBytes = 0;
+    this.readyPromise = null;
+    this._resolveReady = null;
+  }
+
+  _settleReady(result) {
+    if (this._resolveReady) {
+      const resolve = this._resolveReady;
+      this._resolveReady = null;
+      resolve(result);
+    }
   }
 
   connect() {
     if (!env.deepgramApiKey) {
-      this.onError?.({
+      const err = {
         code: 'STT_NOT_CONFIGURED',
-        message: 'DEEPGRAM_API_KEY is not configured on the server.',
-      });
-      return;
+        message: 'Deepgram API key is missing on the server.',
+      };
+      this.hasFailed = true;
+      this.onError?.(err);
+      this.readyPromise = Promise.resolve({ ready: false, ...err });
+      return this.readyPromise;
     }
 
     this.isClosing = false;
     this.isReady = false;
+    this.hasFailed = false;
+
+    this.readyPromise = new Promise((resolve) => {
+      this._resolveReady = resolve;
+    });
 
     const params = new URLSearchParams({
       model: 'nova-2',
@@ -100,12 +122,16 @@ export class DeepgramStreamSession {
       punctuate: 'true',
       diarize: 'true',
       interim_results: 'true',
+      endpointing: '300',
       utterance_end_ms: '1000',
       vad_events: 'true',
     });
 
     const url = `wss://api.deepgram.com/v1/listen?${params.toString()}`;
     this.onStatus?.('connecting');
+    console.log(
+      `[Deepgram] Connecting live stream (meeting: ${this.meetingId}, mimeType: ${this.mimeType || 'auto'})`
+    );
 
     this.ws = new WebSocket(url, {
       headers: {
@@ -115,33 +141,40 @@ export class DeepgramStreamSession {
 
     this.ws.on('open', () => {
       this.isReady = true;
-      console.log('[Deepgram] Streaming connection established');
+      console.log(`[Deepgram] Streaming connection established (meeting: ${this.meetingId})`);
       this.onStatus?.('connected');
       this.startKeepAlive();
-
-      while (this.pendingChunks.length > 0 && this.ws?.readyState === WebSocket.OPEN) {
-        const chunk = this.pendingChunks.shift();
-        this.ws.send(chunk);
-      }
+      this._flushPendingChunks();
+      this._settleReady({ ready: true });
     });
 
     this.ws.on('message', (raw) => {
       try {
         const data = JSON.parse(raw.toString());
-        // Diagnostic: log every message type from Deepgram
-        const transcript = data.channel?.alternatives?.[0]?.transcript || '';
-        console.log(
-          `[Deepgram] MSG type=${data.type} is_final=${data.is_final ?? 'n/a'} speech_final=${data.speech_final ?? 'n/a'} text="${transcript.slice(0, 80)}"`
-        );
+        if (data.type === 'Error') {
+          console.error('[Deepgram] Stream error payload:', data.description || data.message || data.err_msg);
+          this.onError?.({
+            code: 'STT_PROVIDER_ERROR',
+            message: data.description || data.message || 'Deepgram returned a streaming error.',
+          });
+          return;
+        }
+
         const segment = parseDeepgramResult(data, {
           meetingId: this.meetingId,
           timeOffsetSeconds: this.timeOffsetSeconds,
         });
         if (!segment) return;
 
-        console.log(
-          `[Deepgram] Transcript received (${segment.isFinal ? 'final' : 'interim'} @ ${segment.timestampLabel})`
-        );
+        if (segment.isFinal) {
+          console.log(
+            `[Deepgram] Final transcript received (${segment.speaker} @ ${segment.timestampLabel}): "${segment.text.slice(0, 80)}"`
+          );
+        } else {
+          console.log(
+            `[Deepgram] Interim transcript received (@ ${segment.timestampLabel}): "${segment.text.slice(0, 80)}"`
+          );
+        }
         this.onTranscript?.(segment);
       } catch (err) {
         console.error('[Deepgram] Failed to parse streaming message:', err.message);
@@ -149,37 +182,90 @@ export class DeepgramStreamSession {
     });
 
     this.ws.on('unexpected-response', (_req, res) => {
-      const msg = `Deepgram rejected streaming connection (HTTP ${res.statusCode} ${res.statusMessage || ''}). Verify DEEPGRAM_API_KEY.`;
+      const msg = `Deepgram connection rejected (HTTP ${res.statusCode} ${res.statusMessage || ''}). Check DEEPGRAM_API_KEY.`;
       console.error('[Deepgram]', msg);
-      this.onError?.({
-        code: 'STT_AUTH_ERROR',
-        message: msg,
-      });
+      this.hasFailed = true;
+      this.pendingChunks = [];
+      const err = { code: 'STT_AUTH_ERROR', message: msg };
+      this.onError?.(err);
+      this._settleReady({ ready: false, ...err });
     });
 
     this.ws.on('error', (err) => {
       console.error('[Deepgram] WebSocket error:', err.message);
-      this.onError?.({
+      this.hasFailed = true;
+      const errorPayload = {
         code: 'STT_STREAM_ERROR',
-        message: err.message || 'Streaming speech-to-text connection error.',
-      });
+        message: err.message || 'Deepgram connection failed.',
+      };
+      this.onError?.(errorPayload);
+      this._settleReady({ ready: false, ...errorPayload });
     });
 
-    this.ws.on('close', (code) => {
+    this.ws.on('close', (code, reason) => {
       this.isReady = false;
       this.stopKeepAlive();
+      const reasonText = reason ? reason.toString() : '';
+      console.log(`[Deepgram] Connection closed (meeting: ${this.meetingId}, code: ${code}${reasonText ? `, reason: ${reasonText}` : ''})`);
+      this._settleReady({ ready: false, code, message: 'Deepgram connection closed.' });
       if (!this.isClosing) {
-        this.onStatus?.('disconnected', { code });
+        this.onStatus?.('disconnected', {
+          code,
+          message: 'Transcription service disconnected.',
+        });
       }
     });
+
+    return this.readyPromise;
+  }
+
+  async waitUntilReady(timeoutMs = 4000) {
+    if (this.isReady) return { ready: true };
+    if (!this.readyPromise) return { ready: false, code: 'STT_NOT_STARTED', message: 'Deepgram session not initialized.' };
+    return Promise.race([
+      this.readyPromise,
+      new Promise((resolve) =>
+        setTimeout(() => resolve({ ready: this.isReady, timedOut: true }), timeoutMs)
+      ),
+    ]);
+  }
+
+  _sendBuffer(buffer) {
+    this.ws.send(buffer);
+    this.forwardedChunks += 1;
+    this.forwardedBytes += buffer.length;
+    if (this.forwardedChunks === 1 || this.forwardedChunks % 20 === 0) {
+      console.log(
+        `[Deepgram] Audio forwarded (#${this.forwardedChunks}, ${buffer.length} bytes, total: ${this.forwardedBytes} bytes)`
+      );
+    }
+  }
+
+  _flushPendingChunks() {
+    while (this.pendingChunks.length > 0 && this.ws?.readyState === WebSocket.OPEN && this.isReady) {
+      const chunk = this.pendingChunks.shift();
+      this._sendBuffer(chunk);
+    }
   }
 
   sendAudio(buffer) {
     if (!buffer || buffer.length === 0) return;
+    if (this.isClosing || this.hasFailed) {
+      console.warn(
+        `[Deepgram] Skipped audio chunk (${buffer.length} bytes) — isClosing=${this.isClosing}, hasFailed=${this.hasFailed}`
+      );
+      return;
+    }
     if (this.ws && this.ws.readyState === WebSocket.OPEN && this.isReady) {
-      this.ws.send(buffer);
-    } else if (!this.isClosing && this.pendingChunks.length < 60) {
+      this._flushPendingChunks();
+      this._sendBuffer(buffer);
+    } else if (this.pendingChunks.length < 120) {
       this.pendingChunks.push(buffer);
+      if (this.pendingChunks.length === 1) {
+        console.log(`[Deepgram] Queued initial audio chunk while connecting (${buffer.length} bytes)`);
+      }
+    } else {
+      console.warn('[Deepgram] Dropped audio chunk — pending buffer full (120 chunks)');
     }
   }
 
@@ -200,49 +286,81 @@ export class DeepgramStreamSession {
   }
 
   /**
-   * Sends Finalize + CloseStream and waits briefly for Deepgram to flush pending final transcripts.
+   * Flushes any pending audio, sends Finalize + CloseStream, and waits briefly for final transcripts.
    */
-  async finishAndClose(timeoutMs = 1500) {
+  async finishAndClose(timeoutMs = 4000) {
     this.isClosing = true;
     this.stopKeepAlive();
-    this.pendingChunks = [];
 
-    if (!this.ws) return;
+    if (!this.ws) {
+      this.pendingChunks = [];
+      return;
+    }
 
     const ws = this.ws;
-    this.ws = null;
+
+    if (ws.readyState === WebSocket.CONNECTING && this.pendingChunks.length > 0) {
+      await Promise.race([
+        this.readyPromise,
+        new Promise((resolve) => setTimeout(resolve, 1000)),
+      ]);
+    }
 
     if (ws.readyState === WebSocket.OPEN) {
+      while (this.pendingChunks.length > 0) {
+        const chunk = this.pendingChunks.shift();
+        this._sendBuffer(chunk);
+      }
+
+      console.log(
+        `[Deepgram] Finalizing stream (meeting: ${this.meetingId}, forwardedChunks: ${this.forwardedChunks}, forwardedBytes: ${this.forwardedBytes})`
+      );
+
       await new Promise((resolve) => {
+        let closeTimer = null;
+        const done = () => {
+          clearTimeout(timer);
+          clearTimeout(closeTimer);
+          resolve();
+        };
+
         const timer = setTimeout(() => {
           try {
             ws.close();
           } catch {
             // Ignore
           }
-          resolve();
+          done();
         }, timeoutMs);
 
-        ws.once('close', () => {
-          clearTimeout(timer);
-          resolve();
-        });
+        ws.once('close', done);
 
         try {
           ws.send(JSON.stringify({ type: 'Finalize' }));
-          ws.send(JSON.stringify({ type: 'CloseStream' }));
+          // Give Deepgram a brief window to finalize the trailing speech before CloseStream
+          closeTimer = setTimeout(() => {
+            try {
+              if (ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: 'CloseStream' }));
+              }
+            } catch {
+              done();
+            }
+          }, 450);
         } catch {
-          clearTimeout(timer);
-          resolve();
+          done();
         }
       });
     } else {
+      this.pendingChunks = [];
       try {
         ws.close();
       } catch {
         // Ignore
       }
     }
+
+    this.ws = null;
   }
 
   close() {

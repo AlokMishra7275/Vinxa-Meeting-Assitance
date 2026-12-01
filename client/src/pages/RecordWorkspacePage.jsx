@@ -16,6 +16,10 @@ import { useAuth } from '../context/AuthContext.jsx';
 import { createRecordingSocket } from '../services/socket.js';
 import { VinxaAudioEngine, checkBrowserSupport } from '../services/audioEngine.js';
 import { recoveryStore } from '../services/recoveryStore.js';
+import {
+  RECORDING_STATES,
+  isRecordingActiveState,
+} from '../services/recordingStateMachine.js';
 import { formatDuration } from '../utils/formatters.js';
 import { StatusBadge } from '../components/ui/StatusBadge.jsx';
 import { AudioSourceSelector } from '../components/recording/AudioSourceSelector.jsx';
@@ -30,11 +34,15 @@ export function RecordWorkspacePage() {
   const [audioSource, setAudioSource] = useState(
     user?.preferences?.defaultAudioSource || 'microphone'
   );
-  const [status, setStatus] = useState('idle'); // idle | connecting | recording | paused | processing
+  const [status, setStatus] = useState(RECORDING_STATES.IDLE);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [socketState, setSocketState] = useState('disconnected'); // disconnected | connected | reconnecting
   const [sttState, setSttState] = useState({ status: 'idle', message: '' });
-  const [sourceInfo, setSourceInfo] = useState({ micLabel: null, tabLabel: null });
+  const [sourceInfo, setSourceInfo] = useState({
+    micLabel: null,
+    tabLabel: null,
+    mimeType: '',
+  });
   const [segments, setSegments] = useState([]);
   const [interimSegment, setInterimSegment] = useState(null);
   const [errorBanner, setErrorBanner] = useState('');
@@ -45,18 +53,24 @@ export function RecordWorkspacePage() {
   const meetingIdRef = useRef(null);
   const segmentsRef = useRef([]);
   const elapsedRef = useRef(0);
-  const statusRef = useRef('idle');
+  const statusRef = useRef(RECORDING_STATES.IDLE);
   const seenIdsRef = useRef(new Set());
+  const isInitialConnectRef = useRef(true);
+  const emittedChunkCountRef = useRef(0);
 
   const browserSupport = checkBrowserSupport();
 
-  useEffect(() => {
-    statusRef.current = status;
-  }, [status]);
+  const setStatusSynced = (nextState) => {
+    statusRef.current = nextState;
+    setStatus(nextState);
+  };
 
   useEffect(() => {
     segmentsRef.current = segments;
-    if (meetingIdRef.current && (status === 'recording' || status === 'paused')) {
+    if (
+      meetingIdRef.current &&
+      (status === RECORDING_STATES.RECORDING || status === RECORDING_STATES.PAUSED)
+    ) {
       recoveryStore.save({
         meetingId: meetingIdRef.current,
         title,
@@ -67,9 +81,9 @@ export function RecordWorkspacePage() {
     }
   }, [segments, title, audioSource, status]);
 
-  // Real elapsed timer that ticks only while status === 'recording'
+  // Real elapsed timer that ticks only while actively recording
   useEffect(() => {
-    if (status !== 'recording') return undefined;
+    if (status !== RECORDING_STATES.RECORDING) return undefined;
     const timer = setInterval(() => {
       elapsedRef.current += 1;
       setElapsedSeconds(elapsedRef.current);
@@ -80,7 +94,10 @@ export function RecordWorkspacePage() {
   // Warn user before accidentally closing tab while recording is active
   useEffect(() => {
     const handleBeforeUnload = (e) => {
-      if (statusRef.current === 'recording' || statusRef.current === 'paused') {
+      if (
+        statusRef.current === RECORDING_STATES.RECORDING ||
+        statusRef.current === RECORDING_STATES.PAUSED
+      ) {
         e.preventDefault();
         e.returnValue = '';
       }
@@ -93,51 +110,81 @@ export function RecordWorkspacePage() {
   useEffect(() => {
     return () => {
       audioEngineRef.current?.releaseAll();
-      socketRef.current?.disconnect();
+      if (socketRef.current) {
+        socketRef.current.removeAllListeners();
+        socketRef.current.disconnect();
+      }
     };
   }, []);
 
   const appendFinalSegment = (seg) => {
-    if (!seg?.segmentId || seenIdsRef.current.has(seg.segmentId)) return;
+    if (!seg?.segmentId || !seg?.text || seenIdsRef.current.has(seg.segmentId)) return;
     seenIdsRef.current.add(seg.segmentId);
     setInterimSegment(null);
-    setSegments((prev) => [...prev, seg]);
+    setSegments((prev) => {
+      const next = [...prev, seg];
+      next.sort((a, b) => (a.startSeconds || 0) - (b.startSeconds || 0));
+      return next;
+    });
   };
 
-  const setupSocket = (token, { isRecovery = false, existingMeetingId = null } = {}) => {
+  const cleanupSocket = () => {
     if (socketRef.current) {
+      socketRef.current.removeAllListeners();
+      socketRef.current.io?.off?.('reconnect_attempt');
       socketRef.current.disconnect();
+      socketRef.current = null;
     }
+  };
+
+  const setupSocket = (token) => {
+    cleanupSocket();
+    isInitialConnectRef.current = true;
 
     const socket = createRecordingSocket(token);
     socketRef.current = socket;
 
     socket.on('connect', () => {
       setSocketState('connected');
+      console.info('[Socket] Connected to Vinxa streaming server');
 
-      // If reconnecting mid-recording, re-attach session and restart MediaRecorder for fresh WebM header
-      if (meetingIdRef.current && (statusRef.current === 'recording' || statusRef.current === 'paused')) {
-        socket.emit('start-session', {
-          meetingId: meetingIdRef.current,
-          title,
-          audioSource,
-          timeOffsetSeconds: elapsedRef.current,
-        });
-        if (statusRef.current === 'recording') {
-          audioEngineRef.current?.restartRecorder(250);
-        }
-      } else if (isRecovery && existingMeetingId) {
-        socket.emit('start-session', {
-          meetingId: existingMeetingId,
-          title,
-          audioSource,
-          timeOffsetSeconds: elapsedRef.current,
-        });
+      const wasReconnect = !isInitialConnectRef.current;
+      isInitialConnectRef.current = false;
+
+      // On reconnect mid-recording, re-attach session and await Deepgram readiness before restarting MediaRecorder
+      if (
+        wasReconnect &&
+        meetingIdRef.current &&
+        (statusRef.current === RECORDING_STATES.RECORDING ||
+          statusRef.current === RECORDING_STATES.PAUSED)
+      ) {
+        socket.emit(
+          'start-session',
+          {
+            meetingId: meetingIdRef.current,
+            title,
+            audioSource,
+            timeOffsetSeconds: elapsedRef.current,
+            mimeType: audioEngineRef.current?.mimeType || '',
+          },
+          (ack) => {
+            if (ack?.ok && statusRef.current === RECORDING_STATES.RECORDING) {
+              audioEngineRef.current?.restartRecorder(250);
+            }
+          }
+        );
       }
     });
 
-    socket.on('disconnect', () => {
+    socket.on('disconnect', (reason) => {
       setSocketState('disconnected');
+      console.warn('[Socket] Disconnected:', reason);
+      if (statusRef.current === RECORDING_STATES.PROCESSING) {
+        setStatusSynced(RECORDING_STATES.ERROR);
+        setErrorBanner(
+          'Connection lost while generating AI notes. Your transcript is preserved locally for recovery.'
+        );
+      }
     });
 
     socket.io.on('reconnect_attempt', () => {
@@ -145,29 +192,57 @@ export function RecordWorkspacePage() {
     });
 
     socket.on('stt-status', (payload) => {
+      const nextStatus = payload.status || 'unknown';
       setSttState({
-        status: payload.status || 'unknown',
+        status: nextStatus,
         message: payload.message || '',
       });
+
+      if (nextStatus === 'connected') {
+        console.info('[Transcription] Deepgram live stream ready');
+      } else if (nextStatus === 'error') {
+        console.error('[Transcription] STT error:', payload.message);
+        setErrorBanner(payload.message || 'Deepgram connection failed.');
+      } else if (nextStatus === 'disconnected' && statusRef.current === RECORDING_STATES.RECORDING) {
+        console.warn('[Transcription] STT stream disconnected');
+      }
     });
 
     socket.on('transcript-partial', (seg) => {
-      console.log('[Vinxa] Partial transcript:', seg?.text?.slice(0, 80));
+      console.info('[Transcription] Interim event received:', seg?.text?.slice(0, 80));
       setInterimSegment(seg);
     });
 
     socket.on('transcript-final', (seg) => {
-      console.log('[Vinxa] Final transcript:', seg?.speaker, '—', seg?.text?.slice(0, 80));
+      console.info(
+        `[Transcription] Final event received (${seg?.speaker} @ ${seg?.timestampLabel}):`,
+        seg?.text?.slice(0, 80)
+      );
       appendFinalSegment(seg);
     });
 
+    socket.on('session-started', (payload) => {
+      console.info(
+        `[Socket] session-started acknowledged (meeting: ${payload?.meetingId}, sttReady: ${payload?.sttReady})`
+      );
+    });
+
+    socket.on('session-processing', (payload) => {
+      console.info(`[Transcription] Server processing notes (meeting: ${payload?.meetingId})`);
+    });
+
     socket.on('session-error', (err) => {
-      setErrorBanner(err?.message || 'Recording session error.');
+      const message = err?.message || 'Recording session error.';
+      setErrorBanner(message);
+      if (statusRef.current === RECORDING_STATES.PROCESSING) {
+        setStatusSynced(RECORDING_STATES.ERROR);
+      }
     });
 
     socket.on('session-completed', ({ meetingId }) => {
       recoveryStore.clear();
-      socket.disconnect();
+      setStatusSynced(RECORDING_STATES.COMPLETED);
+      cleanupSocket();
       navigate(`/app/meetings/${meetingId}`);
     });
 
@@ -176,10 +251,12 @@ export function RecordWorkspacePage() {
 
   const handleStartRecording = async (resumeFromRecovery = false) => {
     setErrorBanner('');
+    setSttState({ status: 'idle', message: '' });
 
     if (!browserSupport.supported) {
+      setStatusSynced(RECORDING_STATES.ERROR);
       setErrorBanner(
-        'Audio recording APIs are unavailable in this browser. Please open Vinxa in desktop Google Chrome or Microsoft Edge.'
+        'Browser does not support audio recording. Please open Vinxa in desktop Google Chrome or Microsoft Edge.'
       );
       return;
     }
@@ -190,14 +267,18 @@ export function RecordWorkspacePage() {
       return;
     }
 
-    setStatus('connecting');
+    setStatusSynced(RECORDING_STATES.REQUESTING_PERMISSION);
 
     try {
       const engine = new VinxaAudioEngine();
       audioEngineRef.current = engine;
 
       const acquired = await engine.acquireStreams(audioSource);
-      setSourceInfo({ micLabel: acquired.micLabel, tabLabel: acquired.tabLabel });
+      setSourceInfo({
+        micLabel: acquired.micLabel,
+        tabLabel: acquired.tabLabel,
+        mimeType: acquired.mimeType,
+      });
 
       if (!resumeFromRecovery) {
         meetingIdRef.current = null;
@@ -218,10 +299,10 @@ export function RecordWorkspacePage() {
 
       const socket = setupSocket(token);
 
-      await new Promise((resolve, reject) => {
+      const sessionAck = await new Promise((resolve, reject) => {
         const timeout = setTimeout(() => {
-          reject(new Error('Timed out connecting to Vinxa streaming server.'));
-        }, 10000);
+          reject(new Error('Unable to connect to Vinxa server (connection timed out).'));
+        }, 15000);
 
         socket.once('connect', () => {
           socket.emit(
@@ -231,6 +312,7 @@ export function RecordWorkspacePage() {
               title,
               audioSource,
               timeOffsetSeconds: elapsedRef.current,
+              mimeType: acquired.mimeType || '',
             },
             (ack) => {
               clearTimeout(timeout);
@@ -246,20 +328,41 @@ export function RecordWorkspacePage() {
 
         socket.once('connect_error', (err) => {
           clearTimeout(timeout);
-          reject(new Error(err?.message || 'Unable to connect to real-time transcription server.'));
+          reject(new Error(err?.message || 'Unable to connect to Vinxa server.'));
         });
       });
 
-      // Set statusRef synchronously before starting MediaRecorder so the initial WebM header chunk is never dropped
-      statusRef.current = 'recording';
+      console.info(
+        `[Transcription] Session ready (meeting: ${sessionAck.meetingId}, sttReady: ${sessionAck.sttReady})`
+      );
+
+      if (sessionAck.sttError) {
+        setErrorBanner(sessionAck.sttError);
+      }
+
+      // Update statusRef synchronously before starting MediaRecorder so chunk #0 (WebM header) is never dropped
+      emittedChunkCountRef.current = 0;
       setRecoveryCandidate(null);
-      setStatus('recording');
+      setStatusSynced(RECORDING_STATES.RECORDING);
 
       engine.startRecorder({
         timesliceMs: 250,
         onChunk: (arrayBuffer) => {
-          if (socketRef.current?.connected && statusRef.current === 'recording') {
+          if (socketRef.current?.connected && statusRef.current === RECORDING_STATES.RECORDING) {
             socketRef.current.emit('audio-chunk', arrayBuffer);
+            emittedChunkCountRef.current += 1;
+            if (
+              emittedChunkCountRef.current === 1 ||
+              emittedChunkCountRef.current % 20 === 0
+            ) {
+              console.info(
+                `[Socket] Emitted audio chunk #${emittedChunkCountRef.current} (${arrayBuffer.byteLength} bytes)`
+              );
+            }
+          } else {
+            console.warn(
+              `[Socket] Dropped audio chunk (${arrayBuffer.byteLength} bytes) — connected=${Boolean(socketRef.current?.connected)}, status=${statusRef.current}`
+            );
           }
         },
         onExternalStop: (reason) => {
@@ -271,41 +374,65 @@ export function RecordWorkspacePage() {
         },
       });
     } catch (err) {
-      audioEngineRef.current?.releaseAll();
-      socketRef.current?.disconnect();
-      statusRef.current = 'idle';
-      setStatus('idle');
+      await audioEngineRef.current?.releaseAll();
+      cleanupSocket();
+      setSocketState('disconnected');
+      setStatusSynced(RECORDING_STATES.ERROR);
       setErrorBanner(err.message || 'Could not start recording.');
     }
   };
 
   const handlePauseRecording = () => {
-    if (status !== 'recording' || statusRef.current === 'stopping') return;
-    statusRef.current = 'paused';
+    if (statusRef.current !== RECORDING_STATES.RECORDING) return;
+    setStatusSynced(RECORDING_STATES.PAUSED);
+    setInterimSegment(null);
     audioEngineRef.current?.pause();
     socketRef.current?.emit('pause-session', { durationSeconds: elapsedRef.current });
-    setStatus('paused');
   };
 
   const handleResumeRecording = () => {
-    if (status !== 'paused') return;
-    statusRef.current = 'recording';
-    socketRef.current?.emit('resume-session', { timeOffsetSeconds: elapsedRef.current });
-    audioEngineRef.current?.resume(250);
-    setStatus('recording');
+    if (statusRef.current !== RECORDING_STATES.PAUSED) return;
+    const socket = socketRef.current;
+    if (!socket || !socket.connected) {
+      setErrorBanner('Stream is disconnected. Waiting for reconnection before resuming...');
+      return;
+    }
+
+    socket.emit(
+      'resume-session',
+      {
+        timeOffsetSeconds: elapsedRef.current,
+        mimeType: audioEngineRef.current?.mimeType || '',
+      },
+      (ack) => {
+        if (!ack?.ok) {
+          setErrorBanner(ack?.error || 'Could not resume transcription stream.');
+          return;
+        }
+        setStatusSynced(RECORDING_STATES.RECORDING);
+        audioEngineRef.current?.resume(250);
+      }
+    );
   };
 
   const handleStopRecording = async () => {
-    if (statusRef.current !== 'recording' && statusRef.current !== 'paused') return;
-    statusRef.current = 'stopping';
-    setStatus('processing');
+    if (
+      statusRef.current !== RECORDING_STATES.RECORDING &&
+      statusRef.current !== RECORDING_STATES.PAUSED
+    ) {
+      return;
+    }
+
+    setStatusSynced(RECORDING_STATES.STOPPING);
     setInterimSegment(null);
 
-    // Await async flush so the final audio chunk reaches the backend before stop-session
+    // Flush final audio chunk before closing STT stream
     await audioEngineRef.current?.releaseAll();
+    console.info(`[Socket] Total audio chunks emitted: ${emittedChunkCountRef.current}`);
 
     const socket = socketRef.current;
     if (socket && socket.connected) {
+      setStatusSynced(RECORDING_STATES.PROCESSING);
       socket.emit(
         'stop-session',
         {
@@ -317,7 +444,7 @@ export function RecordWorkspacePage() {
         (ack) => {
           if (!ack?.ok) {
             setErrorBanner(ack?.error || 'Failed to finalize meeting notes.');
-            setStatus('idle');
+            setStatusSynced(RECORDING_STATES.ERROR);
           }
         }
       );
@@ -325,24 +452,53 @@ export function RecordWorkspacePage() {
       setErrorBanner(
         'Connection lost while stopping. Your transcript has been preserved locally for recovery.'
       );
-      setStatus('idle');
+      setStatusSynced(RECORDING_STATES.ERROR);
     } else {
-      setStatus('idle');
+      setStatusSynced(RECORDING_STATES.IDLE);
     }
   };
 
   const handleTitleBlur = () => {
-    if (socketRef.current?.connected && (status === 'recording' || status === 'paused')) {
+    if (
+      socketRef.current?.connected &&
+      (status === RECORDING_STATES.RECORDING || status === RECORDING_STATES.PAUSED)
+    ) {
       socketRef.current.emit('update-title', { title });
     }
   };
 
-  const isSessionActive = status === 'recording' || status === 'paused' || status === 'connecting';
+  const handleResetFromError = () => {
+    setErrorBanner('');
+    setSttState({ status: 'idle', message: '' });
+    setStatusSynced(RECORDING_STATES.IDLE);
+  };
+
+  const isSessionActive = isRecordingActiveState(status);
+  const canStart = status === RECORDING_STATES.IDLE || status === RECORDING_STATES.ERROR;
+  const noSpeechYet =
+    status === RECORDING_STATES.RECORDING &&
+    elapsedSeconds >= 10 &&
+    segments.length === 0 &&
+    !interimSegment &&
+    sttState.status === 'connected';
+
+  const sttStatusLabel =
+    sttState.status === 'connecting'
+      ? 'Waiting for transcription service...'
+      : sttState.status === 'connected'
+        ? 'Connected'
+        : sttState.status === 'unconfigured'
+          ? 'API Key Missing'
+          : sttState.status === 'error'
+            ? 'Connection Failed'
+            : sttState.status === 'disconnected'
+              ? 'Disconnected'
+              : sttState.status;
 
   return (
     <div className="space-y-6">
       {/* Recovery Banner if previous interrupted session exists */}
-      {recoveryCandidate && status === 'idle' && (
+      {recoveryCandidate && canStart && (
         <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/25 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-start gap-3">
             <RotateCcw className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
@@ -379,7 +535,7 @@ export function RecordWorkspacePage() {
       )}
 
       {/* Active Recording Warning */}
-      {(status === 'recording' || status === 'paused') && (
+      {(status === RECORDING_STATES.RECORDING || status === RECORDING_STATES.PAUSED) && (
         <div className="px-4 py-2.5 rounded-xl bg-rose-500/10 border border-rose-500/25 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 text-xs sm:text-sm text-rose-200">
             <span className="w-2.5 h-2.5 rounded-full bg-rose-500 animate-rec-dot shrink-0" />
@@ -397,16 +553,32 @@ export function RecordWorkspacePage() {
       )}
 
       {errorBanner && (
-        <div className="p-4 rounded-xl bg-rose-500/10 border border-rose-500/30 flex items-start gap-3 text-sm text-rose-200">
-          <AlertTriangle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
-          <div className="flex-1">{errorBanner}</div>
+        <div className="p-4 rounded-xl bg-rose-500/10 border border-rose-500/30 flex items-start justify-between gap-3 text-sm text-rose-200">
+          <div className="flex items-start gap-3 flex-1">
+            <AlertTriangle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
+            <div className="flex-1">{errorBanner}</div>
+          </div>
+          {status === RECORDING_STATES.ERROR && (
+            <button
+              type="button"
+              onClick={handleResetFromError}
+              className="px-3 py-1 rounded-lg text-xs font-medium bg-white/10 hover:bg-white/15 text-white shrink-0"
+            >
+              Dismiss
+            </button>
+          )}
         </div>
       )}
 
-      {sttState.status === 'unconfigured' && (
+      {(sttState.status === 'unconfigured' || sttState.status === 'disconnected') && (
         <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/25 flex items-start gap-2.5 text-xs text-amber-200">
           <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-          <span>{sttState.message}</span>
+          <span>
+            {sttState.message ||
+              (sttState.status === 'unconfigured'
+                ? 'Deepgram API key is missing on the server.'
+                : 'Transcription service disconnected.')}
+          </span>
         </div>
       )}
 
@@ -423,7 +595,7 @@ export function RecordWorkspacePage() {
               value={title}
               onChange={(e) => setTitle(e.target.value)}
               onBlur={handleTitleBlur}
-              disabled={status === 'processing'}
+              disabled={status === RECORDING_STATES.PROCESSING || status === RECORDING_STATES.STOPPING}
               placeholder="e.g. Product Architecture Review"
               className="w-full px-3.5 py-2.5 rounded-lg bg-[#090d16] border border-white/[0.1] text-white placeholder-slate-500 text-base font-medium focus:outline-none focus:border-indigo-500/60"
             />
@@ -431,13 +603,13 @@ export function RecordWorkspacePage() {
 
           <div className="flex flex-wrap items-center gap-3 lg:pt-5">
             <div className="px-3.5 py-2 rounded-lg bg-[#090d16] border border-white/[0.08] flex items-center gap-2.5">
-              <StatusBadge status={status === 'idle' ? 'completed' : status} />
+              <StatusBadge status={status} />
               <span className="font-mono text-lg font-semibold text-white tracking-tight">
                 {formatDuration(elapsedSeconds)}
               </span>
             </div>
 
-            {status === 'idle' && (
+            {canStart && (
               <button
                 type="button"
                 onClick={() => handleStartRecording(false)}
@@ -448,7 +620,7 @@ export function RecordWorkspacePage() {
               </button>
             )}
 
-            {status === 'connecting' && (
+            {status === RECORDING_STATES.REQUESTING_PERMISSION && (
               <button
                 type="button"
                 disabled
@@ -459,7 +631,7 @@ export function RecordWorkspacePage() {
               </button>
             )}
 
-            {status === 'recording' && (
+            {status === RECORDING_STATES.RECORDING && (
               <>
                 <button
                   type="button"
@@ -480,7 +652,7 @@ export function RecordWorkspacePage() {
               </>
             )}
 
-            {status === 'paused' && (
+            {status === RECORDING_STATES.PAUSED && (
               <>
                 <button
                   type="button"
@@ -501,10 +673,12 @@ export function RecordWorkspacePage() {
               </>
             )}
 
-            {status === 'processing' && (
+            {(status === RECORDING_STATES.STOPPING || status === RECORDING_STATES.PROCESSING) && (
               <div className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-indigo-500/15 text-indigo-200 border border-indigo-500/30 text-sm font-medium">
                 <Loader2 className="w-4 h-4 animate-spin" />
-                Generating AI Meeting Notes...
+                {status === RECORDING_STATES.STOPPING
+                  ? 'Finalizing Audio...'
+                  : 'Generating AI Meeting Notes...'}
               </div>
             )}
           </div>
@@ -514,15 +688,15 @@ export function RecordWorkspacePage() {
         <AudioSourceSelector
           value={audioSource}
           onChange={setAudioSource}
-          disabled={isSessionActive || status === 'processing'}
+          disabled={isSessionActive || status === RECORDING_STATES.PROCESSING}
         />
 
         {/* Real-time Audio Waveform + Connection Telemetry */}
         <div className="space-y-2.5">
           <WaveformVisualizer
             audioEngine={audioEngineRef.current}
-            isRecording={status === 'recording'}
-            isPaused={status === 'paused'}
+            isRecording={status === RECORDING_STATES.RECORDING}
+            isPaused={status === RECORDING_STATES.PAUSED}
           />
 
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
@@ -537,6 +711,11 @@ export function RecordWorkspacePage() {
               {sourceInfo.tabLabel && (
                 <span>
                   Tab: <strong className="text-slate-200">{sourceInfo.tabLabel}</strong>
+                </span>
+              )}
+              {sourceInfo.mimeType && (
+                <span className="font-mono text-[11px] text-slate-500">
+                  {sourceInfo.mimeType}
                 </span>
               )}
             </div>
@@ -563,7 +742,18 @@ export function RecordWorkspacePage() {
 
               {sttState.status && sttState.status !== 'idle' && (
                 <span className="text-slate-400">
-                  STT: <strong className="text-slate-200 capitalize">{sttState.status}</strong>
+                  STT:{' '}
+                  <strong
+                    className={
+                      sttState.status === 'connected'
+                        ? 'text-emerald-300'
+                        : sttState.status === 'error'
+                          ? 'text-rose-300'
+                          : 'text-amber-300'
+                    }
+                  >
+                    {sttStatusLabel}
+                  </strong>
                 </span>
               )}
             </div>
@@ -576,6 +766,8 @@ export function RecordWorkspacePage() {
         segments={segments}
         interimSegment={interimSegment}
         defaultAutoScroll={user?.preferences?.autoScrollTranscript ?? true}
+        isRecording={status === RECORDING_STATES.RECORDING}
+        noSpeechYet={noSpeechYet}
       />
     </div>
   );

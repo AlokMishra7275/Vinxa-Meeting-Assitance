@@ -40,21 +40,23 @@ export function registerRecordingSocket(io) {
     return session;
   }
 
-  function createSttForSession(socket, sessionState, timeOffsetSeconds = 0) {
+  async function createSttForSession(socket, sessionState, { timeOffsetSeconds = 0, mimeType = '' } = {}) {
     sessionState.stt?.close();
+    sessionState.stt = null;
 
     const { sttConfigured } = getProviderReadiness();
     if (!sttConfigured) {
       socket.emit('stt-status', {
         status: 'unconfigured',
-        message: 'DEEPGRAM_API_KEY is not configured on the server. Audio is still captured locally.',
+        message: 'Deepgram API key is missing on the server. Audio is still captured locally.',
       });
-      return null;
+      return { ready: false, status: 'unconfigured', message: 'Deepgram API key is missing on the server.' };
     }
 
     const stt = new DeepgramStreamSession({
       meetingId: sessionState.meetingId,
       timeOffsetSeconds,
+      mimeType,
       onStatus: (status, meta) => {
         socket.emit('stt-status', { status, ...meta });
       },
@@ -96,7 +98,9 @@ export function registerRecordingSocket(io) {
                 },
               }
             );
-            console.log(`[Transcript] Segment saved (${persistedSegment.segmentId})`);
+            console.log(
+              `[Transcript] Segment saved (meeting: ${sessionState.meetingId}, id: ${persistedSegment.segmentId})`
+            );
           } catch (dbErr) {
             console.error('[Transcript] Failed to save segment:', dbErr.message);
           }
@@ -104,13 +108,13 @@ export function registerRecordingSocket(io) {
       },
     });
 
-    stt.connect();
     sessionState.stt = stt;
-    return stt;
+    stt.connect();
+    return stt.waitUntilReady(4000);
   }
 
   io.on('connection', (socket) => {
-    console.log(`[Socket] Connected (user: ${socket.user.id})`);
+    console.log(`[Socket] Connected (user: ${socket.user.id}, socket: ${socket.id})`);
 
     socket.on('start-session', async (payload = {}, ack) => {
       try {
@@ -134,6 +138,7 @@ export function registerRecordingSocket(io) {
           title = 'Untitled Meeting',
           audioSource = 'microphone',
           timeOffsetSeconds = 0,
+          mimeType = '',
         } = payload;
 
         let meeting;
@@ -163,6 +168,7 @@ export function registerRecordingSocket(io) {
         const sessionState = {
           meetingId: String(meeting._id),
           userId: socket.user.id,
+          mimeType,
           segments: [...existingSegments],
           seenSegmentIds: new Set(existingSegments.map((s) => s.segmentId)),
           stt: null,
@@ -171,19 +177,26 @@ export function registerRecordingSocket(io) {
         };
 
         activeSessions.set(socket.id, sessionState);
-        createSttForSession(socket, sessionState, Number(timeOffsetSeconds) || 0);
+        const sttInit = await createSttForSession(socket, sessionState, {
+          timeOffsetSeconds: Number(timeOffsetSeconds) || 0,
+          mimeType,
+        });
 
         const readiness = getProviderReadiness();
         const response = {
           ok: true,
           meetingId: sessionState.meetingId,
           sttConfigured: readiness.sttConfigured,
+          sttReady: Boolean(sttInit?.ready),
+          sttError: sttInit?.ready ? null : sttInit?.message || null,
           aiConfigured: readiness.aiConfigured,
           databaseConnected: isDatabaseConnected(),
         };
         ack?.(response);
         socket.emit('session-started', response);
-        console.log(`[Recording] Recording started (meeting: ${sessionState.meetingId})`);
+        console.log(
+          `[Recording] Session started (user: ${socket.user.id}, meeting: ${sessionState.meetingId}, source: ${meeting.audioSource}, mimeType: ${mimeType || 'auto'}, sttReady: ${response.sttReady})`
+        );
       } catch (err) {
         console.error('[Socket] start-session error:', err.message);
         const msg = err.message || 'Failed to start recording session.';
@@ -192,31 +205,59 @@ export function registerRecordingSocket(io) {
       }
     });
 
-    socket.on('restart-stt-stream', ({ timeOffsetSeconds = 0 } = {}) => {
+    socket.on('restart-stt-stream', async ({ timeOffsetSeconds = 0, mimeType = '' } = {}, ack) => {
       const session = activeSessions.get(socket.id);
-      if (!session || session.isStopping) return;
-      createSttForSession(socket, session, Number(timeOffsetSeconds) || 0);
+      if (!session || session.isStopping) {
+        ack?.({ ok: false, error: 'No active session.' });
+        return;
+      }
+      const sttInit = await createSttForSession(socket, session, {
+        timeOffsetSeconds: Number(timeOffsetSeconds) || 0,
+        mimeType: mimeType || session.mimeType || '',
+      });
+      ack?.({ ok: true, sttReady: Boolean(sttInit?.ready), sttError: sttInit?.message || null });
     });
 
     socket.on('audio-chunk', (chunk) => {
       const session = activeSessions.get(socket.id);
-      if (!session?.stt || session.isStopping) return;
+      if (!session || session.isStopping) return;
+      if (!session.stt) {
+        if (session.chunkCount === 0) {
+          console.warn(`[Audio] Chunk arrived without active STT session (meeting: ${session.meetingId})`);
+        }
+        return;
+      }
 
       let buffer;
       if (Buffer.isBuffer(chunk)) {
         buffer = chunk;
-      } else if (chunk instanceof ArrayBuffer || ArrayBuffer.isView(chunk)) {
+      } else if (chunk instanceof ArrayBuffer) {
         buffer = Buffer.from(chunk);
+      } else if (ArrayBuffer.isView(chunk)) {
+        buffer = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
       } else {
+        console.warn(`[Audio] Rejected non-binary chunk (type: ${typeof chunk})`);
         return;
       }
 
       if (buffer.length === 0 || buffer.length > MAX_AUDIO_CHUNK_BYTES) {
+        console.warn(`[Audio] Rejected invalid chunk size: ${buffer.length} bytes`);
         return;
       }
 
       session.chunkCount += 1;
-      if (session.chunkCount === 1 || session.chunkCount % 20 === 0) {
+      if (session.chunkCount === 1) {
+        const magic = buffer.subarray(0, 4).toString('hex');
+        const containerHint =
+          magic === '1a45dfa3'
+            ? 'WebM'
+            : magic === '4f676753'
+              ? 'Ogg'
+              : `unknown(${magic})`;
+        console.log(
+          `[Audio] Audio chunk received (#1, ${buffer.length} bytes, container: ${containerHint})`
+        );
+      } else if (session.chunkCount % 20 === 0) {
         console.log(`[Audio] Audio chunk received (#${session.chunkCount}, ${buffer.length} bytes)`);
       }
       session.stt.sendAudio(buffer);
@@ -233,23 +274,34 @@ export function registerRecordingSocket(io) {
 
     socket.on('pause-session', async ({ durationSeconds = 0 } = {}) => {
       const session = activeSessions.get(socket.id);
-      if (!session || !isDatabaseConnected()) return;
-      await Meeting.updateOne(
-        { _id: session.meetingId, ownerId: session.userId },
-        { $set: { status: 'paused', durationSeconds: Math.max(0, Math.round(durationSeconds)) } }
-      );
+      if (!session) return;
+      session.stt?.close();
+      session.stt = null;
+      if (isDatabaseConnected()) {
+        await Meeting.updateOne(
+          { _id: session.meetingId, ownerId: session.userId },
+          { $set: { status: 'paused', durationSeconds: Math.max(0, Math.round(durationSeconds)) } }
+        );
+      }
     });
 
-    socket.on('resume-session', async ({ timeOffsetSeconds = 0 } = {}) => {
+    socket.on('resume-session', async ({ timeOffsetSeconds = 0, mimeType = '' } = {}, ack) => {
       const session = activeSessions.get(socket.id);
-      if (!session || session.isStopping) return;
+      if (!session || session.isStopping) {
+        ack?.({ ok: false, error: 'No active session to resume.' });
+        return;
+      }
       if (isDatabaseConnected()) {
         await Meeting.updateOne(
           { _id: session.meetingId, ownerId: session.userId },
           { $set: { status: 'recording' } }
         );
       }
-      createSttForSession(socket, session, Number(timeOffsetSeconds) || 0);
+      const sttInit = await createSttForSession(socket, session, {
+        timeOffsetSeconds: Number(timeOffsetSeconds) || 0,
+        mimeType: mimeType || session.mimeType || '',
+      });
+      ack?.({ ok: true, sttReady: Boolean(sttInit?.ready), sttError: sttInit?.message || null });
     });
 
     socket.on('stop-session', async (payload = {}, ack) => {
@@ -274,7 +326,7 @@ export function registerRecordingSocket(io) {
         console.log(`[Recording] Recording stopped (meeting: ${targetMeetingId})`);
 
         if (session?.stt) {
-          await session.stt.finishAndClose(1500);
+          await session.stt.finishAndClose(4000);
         }
         activeSessions.delete(socket.id);
 
@@ -360,7 +412,8 @@ export function registerRecordingSocket(io) {
       }
     });
 
-    socket.on('disconnect', async () => {
+    socket.on('disconnect', async (reason) => {
+      console.log(`[Socket] Disconnected (user: ${socket.user.id}, socket: ${socket.id}, reason: ${reason})`);
       const session = cleanupSession(socket.id);
       if (session && isDatabaseConnected()) {
         try {
