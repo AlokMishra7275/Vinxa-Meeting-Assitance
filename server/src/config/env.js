@@ -21,10 +21,12 @@ for (const candidate of envCandidates) {
   }
 }
 
-if (!loadedEnvPath) {
-  console.warn('[ENV] Warning: No .env file found. Tried:', envCandidates);
-} else {
+if (loadedEnvPath) {
   console.log('[ENV] Loaded environment from:', loadedEnvPath);
+} else if (process.env.RENDER || process.env.MONGODB_URI || process.env.DEEPGRAM_API_KEY) {
+  console.log('[ENV] Using platform environment variables (no .env file).');
+} else {
+  console.warn('[ENV] Warning: No .env file found and required variables are not set. Tried:', envCandidates);
 }
 
 const rawOrigins = (process.env.CLIENT_URL || 'http://localhost:5173')
@@ -42,7 +44,7 @@ export const env = {
   deepgramApiKey: process.env.DEEPGRAM_API_KEY || '',
   aiProvider: (process.env.AI_PROVIDER || 'auto').toLowerCase(),
   geminiApiKey: process.env.GEMINI_API_KEY || '',
-  geminiModel: process.env.GEMINI_MODEL || 'gemini-3.8-flash',
+  geminiModel: process.env.GEMINI_MODEL || 'gemini-2.0-flash',
   openaiApiKey: process.env.OPENAI_API_KEY || '',
   openaiModel: process.env.OPENAI_MODEL || 'gpt-4o-mini',
 };
