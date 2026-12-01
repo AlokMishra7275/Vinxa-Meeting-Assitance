@@ -91,6 +91,9 @@ async function startServer() {
       allowedHeaders: ['Content-Type', 'Authorization'],
       credentials: true,
     },
+    perMessageDeflate: false,
+    pingInterval: 15000,
+    pingTimeout: 30000,
     maxHttpBufferSize: 5 * 1024 * 1024,
   });
 

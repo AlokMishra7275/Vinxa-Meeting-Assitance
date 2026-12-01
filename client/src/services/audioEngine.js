@@ -72,6 +72,7 @@ export class VinxaAudioEngine {
     this.onError = null;
     this.isActive = false;
     this.chunkCount = 0;
+    this.recorderEpoch = 0;
     this.chunkReadQueue = Promise.resolve();
   }
 
@@ -202,7 +203,8 @@ export class VinxaAudioEngine {
     if (source === 'microphone') {
       this.mixedStream = this.micStream;
     } else if (source === 'tab') {
-      this.mixedStream = this.tabStream;
+      const tabAudioTracks = this.tabStream.getAudioTracks().filter((t) => t.readyState === 'live');
+      this.mixedStream = new MediaStream(tabAudioTracks);
     } else {
       const destination = this.audioContext.createMediaStreamDestination();
       gainNode.connect(destination);
@@ -248,6 +250,8 @@ export class VinxaAudioEngine {
   _createAndStartMediaRecorder(timesliceMs = 250) {
     if (!this.mixedStream) return;
 
+    this.recorderEpoch += 1;
+    const epoch = this.recorderEpoch;
     this.chunkCount = 0;
     this.chunkReadQueue = Promise.resolve();
 
@@ -257,29 +261,35 @@ export class VinxaAudioEngine {
     this.mimeType = activeMime;
 
     recorder.ondataavailable = (event) => {
-      if (!event.data || event.data.size === 0 || !this.onChunk) {
+      if (epoch !== this.recorderEpoch || !event.data || event.data.size === 0 || !this.onChunk) {
         return;
       }
       const blob = event.data;
       this.chunkReadQueue = this.chunkReadQueue
         .then(async () => {
+          if (epoch !== this.recorderEpoch) return;
           const arrayBuffer = await blob.arrayBuffer();
-          if (!arrayBuffer || arrayBuffer.byteLength === 0) return;
+          if (epoch !== this.recorderEpoch || !arrayBuffer || arrayBuffer.byteLength === 0) return;
           this.chunkCount += 1;
           if (this.chunkCount === 1 || this.chunkCount % 20 === 0) {
+            const level = this.getInputLevel();
             console.info(
-              `[Audio] Audio chunk generated (#${this.chunkCount}, ${arrayBuffer.byteLength} bytes)`
+              `[Audio] Audio chunk generated (#${this.chunkCount}, ${arrayBuffer.byteLength} bytes, inputPeak: ${level.peak}/255)`
             );
           }
           this.onChunk?.(arrayBuffer);
         })
         .catch((err) => {
-          this.onError?.(err?.message || 'Failed to read audio chunk.');
+          if (epoch === this.recorderEpoch) {
+            this.onError?.(err?.message || 'Failed to read audio chunk.');
+          }
         });
     };
 
     recorder.onerror = (event) => {
-      this.onError?.(event?.error?.message || 'MediaRecorder encountered an error.');
+      if (epoch === this.recorderEpoch) {
+        this.onError?.(event?.error?.message || 'MediaRecorder encountered an error.');
+      }
     };
 
     recorder.start(timesliceMs);
@@ -291,9 +301,12 @@ export class VinxaAudioEngine {
 
   restartRecorder(timesliceMs = 250) {
     if (!this.mixedStream || !this.isActive) return;
+    // Advance epoch before stopping old recorder so in-flight blobs cannot leak into the new Deepgram stream
+    this.recorderEpoch += 1;
     if (this.mediaRecorder && this.mediaRecorder.state !== 'inactive') {
       try {
         this.mediaRecorder.ondataavailable = null;
+        this.mediaRecorder.onerror = null;
         this.mediaRecorder.stop();
       } catch {
         // Ignore stop errors
@@ -310,6 +323,22 @@ export class VinxaAudioEngine {
 
   resume(timesliceMs = 250) {
     this.restartRecorder(timesliceMs);
+  }
+
+  getInputLevel() {
+    if (!this.analyser) return { peak: 0, average: 0 };
+    const data = new Uint8Array(this.analyser.frequencyBinCount);
+    this.analyser.getByteFrequencyData(data);
+    let peak = 0;
+    let sum = 0;
+    for (let i = 0; i < data.length; i += 1) {
+      if (data[i] > peak) peak = data[i];
+      sum += data[i];
+    }
+    return {
+      peak,
+      average: data.length > 0 ? Math.round(sum / data.length) : 0,
+    };
   }
 
   getWaveformData(targetArray) {

@@ -146,7 +146,11 @@ export function RecordWorkspacePage() {
 
     socket.on('connect', () => {
       setSocketState('connected');
-      console.info('[Socket] Connected to Vinxa streaming server');
+      const transportName = socket.io?.engine?.transport?.name || 'unknown';
+      console.info(`[Socket] Connected to Vinxa streaming server (transport: ${transportName})`);
+      socket.io?.engine?.once?.('upgrade', (transport) => {
+        console.info(`[Socket] Transport upgraded to: ${transport?.name}`);
+      });
 
       const wasReconnect = !isInitialConnectRef.current;
       isInitialConnectRef.current = false;
@@ -348,7 +352,10 @@ export function RecordWorkspacePage() {
       engine.startRecorder({
         timesliceMs: 250,
         onChunk: (arrayBuffer) => {
-          if (socketRef.current?.connected && statusRef.current === RECORDING_STATES.RECORDING) {
+          const canSend =
+            statusRef.current === RECORDING_STATES.RECORDING ||
+            statusRef.current === RECORDING_STATES.STOPPING;
+          if (socketRef.current?.connected && canSend) {
             socketRef.current.emit('audio-chunk', arrayBuffer);
             emittedChunkCountRef.current += 1;
             if (
@@ -445,7 +452,11 @@ export function RecordWorkspacePage() {
           if (!ack?.ok) {
             setErrorBanner(ack?.error || 'Failed to finalize meeting notes.');
             setStatusSynced(RECORDING_STATES.ERROR);
+            return;
           }
+          console.info(
+            `[Transcription] Backend confirmed chunks received: ${ack.chunksReceived ?? 'n/a'}, forwarded to Deepgram: ${ack.forwardedChunks ?? 'n/a'}`
+          );
         }
       );
     } else if (meetingIdRef.current) {

@@ -328,6 +328,8 @@ export function registerRecordingSocket(io) {
         if (session?.stt) {
           await session.stt.finishAndClose(4000);
         }
+        const chunksReceived = session?.chunkCount || 0;
+        const forwardedChunks = session?.stt?.forwardedChunks || 0;
         activeSessions.delete(socket.id);
 
         if (!isDatabaseConnected()) {
@@ -364,7 +366,13 @@ export function registerRecordingSocket(io) {
         meeting.status = 'processing';
         await meeting.save();
 
-        ack?.({ ok: true, meetingId: String(meeting._id), status: 'processing' });
+        ack?.({
+          ok: true,
+          meetingId: String(meeting._id),
+          status: 'processing',
+          chunksReceived,
+          forwardedChunks,
+        });
         socket.emit('session-processing', { meetingId: String(meeting._id) });
 
         try {
