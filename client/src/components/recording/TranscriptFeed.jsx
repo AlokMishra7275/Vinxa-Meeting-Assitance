@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { ArrowDownCircle, Pause, Play, MessageSquareText } from 'lucide-react';
 import { getSpeakerColor } from '../../utils/formatters.js';
+import { useI18n } from '../../context/I18nContext.jsx';
 
 export function TranscriptFeed({
   segments = [],
@@ -9,6 +10,7 @@ export function TranscriptFeed({
   isRecording = false,
   noSpeechYet = false,
 }) {
+  const { t } = useI18n();
   const [autoScroll, setAutoScroll] = useState(defaultAutoScroll);
   const bottomRef = useRef(null);
 
@@ -23,8 +25,10 @@ export function TranscriptFeed({
       <div className="px-4 py-3 border-b border-white/[0.07] flex items-center justify-between bg-[#0e1422]">
         <div className="flex items-center gap-2">
           <MessageSquareText className="w-4 h-4 text-indigo-400" />
-          <h3 className="text-sm font-medium text-white">Live Transcription</h3>
-          <span className="text-xs text-slate-400 font-mono">({segments.length} segments)</span>
+          <h3 className="text-sm font-medium text-white">{t('record.liveTranscription')}</h3>
+          <span className="text-xs text-slate-400 font-mono">
+            {t('record.segmentsCount', { count: segments.length })}
+          </span>
         </div>
 
         <button
@@ -39,12 +43,12 @@ export function TranscriptFeed({
           {autoScroll ? (
             <>
               <Pause className="w-3 h-3" />
-              Auto-scroll On
+              {t('record.autoScrollOn')}
             </>
           ) : (
             <>
               <Play className="w-3 h-3" />
-              Auto-scroll Paused
+              {t('record.autoScrollPaused')}
             </>
           )}
         </button>
@@ -58,15 +62,13 @@ export function TranscriptFeed({
             </div>
             <p className="text-sm font-medium text-slate-300">
               {noSpeechYet
-                ? 'No speech detected yet'
+                ? t('record.noSpeechTitle')
                 : isRecording
-                  ? 'Listening for speech...'
-                  : 'Waiting for speech'}
+                  ? t('record.listeningTitle')
+                  : t('record.waitingTitle')}
             </p>
             <p className="text-xs text-slate-500 mt-1 max-w-sm">
-              {noSpeechYet
-                ? 'Audio stream is active, but no words have been recognized yet. Make sure your microphone or shared tab is unmuted and speak clearly.'
-                : 'Start recording and speak into your microphone or shared browser tab. Speaker-labeled transcript entries will appear here in real time.'}
+              {noSpeechYet ? t('record.noSpeechDesc') : t('record.waitingDesc')}
             </p>
           </div>
         ) : (
@@ -109,7 +111,7 @@ export function TranscriptFeed({
                     [{interimSegment.timestampLabel}]
                   </span>
                   <span className="text-xs font-medium text-indigo-300">
-                    {interimSegment.speaker} (listening...)
+                    {interimSegment.speaker} ({t('record.listeningTag')})
                   </span>
                 </div>
                 <p className="text-sm text-indigo-100/80 italic leading-relaxed">

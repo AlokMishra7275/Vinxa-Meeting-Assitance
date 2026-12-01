@@ -17,6 +17,11 @@ import {
   generateMeetingNotes,
   searchMeetingsWithAI,
 } from '../src/services/aiService.js';
+import {
+  TRANSCRIPT_LANGUAGES,
+  resolveDeepgramLanguageConfig,
+  resolveAiOutputInstruction,
+} from '../src/config/languages.js';
 import { serializePublicMeeting } from '../src/routes/shareRoutes.js';
 import { signAuthToken, verifyAuthToken } from '../src/middleware/auth.js';
 import { createApp } from '../src/index.js';
@@ -78,6 +83,26 @@ test('sttService formats timestamps and extracts dominant diarized speaker', () 
   const webmStt = new DeepgramStreamSession({ meetingId: 'm1', mimeType: 'audio/webm;codecs=opus' });
   assert.equal(webmStt._hasExpectedHeader(Buffer.from([0x1a, 0x45, 0xdf, 0xa3])), true);
   assert.equal(webmStt._hasExpectedHeader(Buffer.from([0x43, 0xc3, 0x81, 0x00])), false);
+
+  assert.equal(TRANSCRIPT_LANGUAGES.length, 13);
+  assert.equal(resolveDeepgramLanguageConfig('hi').deepgramLanguage, 'hi');
+  assert.equal(resolveDeepgramLanguageConfig('hi').deepgramModel, 'nova-3');
+  assert.equal(resolveDeepgramLanguageConfig('hinglish').deepgramLanguage, 'multi');
+  assert.equal(resolveDeepgramLanguageConfig('auto').deepgramLanguage, 'multi');
+  assert.equal(resolveDeepgramLanguageConfig('ta').deepgramLanguage, 'ta');
+  assert.equal(resolveDeepgramLanguageConfig('unknown-xx').deepgramLanguage, 'en');
+
+  assert.equal(resolveAiOutputInstruction('same', 'hi').targetCode, 'hi');
+  assert.equal(resolveAiOutputInstruction('en', 'hi').targetCode, 'en');
+  assert.match(resolveAiOutputInstruction('hi', 'en').instruction, /Hindi/i);
+
+  const hiPrompt = buildMeetingExtractionPrompt(
+    'हिंदी सिंक',
+    '[00:00:01] Speaker 1: हम शुक्रवार तक प्रोजेक्ट पूरा करेंगे।',
+    { transcriptLanguage: 'hi', outputLanguage: 'en' }
+  );
+  assert.match(hiPrompt, /Required Output Language: English/);
+  assert.match(hiPrompt, /हम शुक्रवार तक प्रोजेक्ट पूरा करेंगे/);
 });
 
 test('aiService strictly normalizes unassigned/unspecified fields without fabrication', async () => {

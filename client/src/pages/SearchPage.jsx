@@ -2,9 +2,11 @@ import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Search, Sparkles, Loader2, ArrowRight } from 'lucide-react';
 import { api } from '../services/api.js';
+import { useI18n } from '../context/I18nContext.jsx';
 import { formatMeetingDate } from '../utils/formatters.js';
 
 export function SearchPage() {
+  const { t } = useI18n();
   const [query, setQuery] = useState('');
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState(null);
@@ -19,7 +21,7 @@ export function SearchPage() {
       const { data } = await api.post('/meetings/search', { query: query.trim() });
       setResult(data);
     } catch (err) {
-      setError(err.response?.data?.error || 'Search failed.');
+      setError(err.response?.data?.error || t('search.searchFailed'));
     } finally {
       setLoading(false);
     }
@@ -28,10 +30,8 @@ export function SearchPage() {
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-2xl font-semibold tracking-tight text-white">AI Meeting Search</h1>
-        <p className="text-sm text-slate-400 mt-1">
-          Ask questions across your past meetings, decisions, action items, and transcripts.
-        </p>
+        <h1 className="text-2xl font-semibold tracking-tight text-white">{t('search.title')}</h1>
+        <p className="text-sm text-slate-400 mt-1">{t('search.subtitle')}</p>
       </div>
 
       <form onSubmit={handleSearch} className="flex flex-col sm:flex-row gap-3">
@@ -41,7 +41,7 @@ export function SearchPage() {
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="e.g. What did we decide about the login page deadline?"
+            placeholder={t('search.placeholder')}
             className="w-full pl-10 pr-4 py-3 rounded-xl bg-[#0e1422] border border-white/[0.1] text-sm text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500/60"
           />
         </div>
@@ -51,7 +51,7 @@ export function SearchPage() {
           className="inline-flex items-center justify-center gap-2 px-5 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-medium transition-colors shrink-0 cursor-pointer disabled:opacity-60"
         >
           {loading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
-          Ask Vinxa
+          {t('search.askBtn')}
         </button>
       </form>
 
@@ -66,7 +66,7 @@ export function SearchPage() {
           <div className="p-5 rounded-2xl bg-indigo-500/[0.07] border border-indigo-500/25 space-y-2">
             <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-indigo-300">
               <Sparkles className="w-3.5 h-3.5" />
-              Answer
+              {t('search.answerLabel')}
             </div>
             <p className="text-sm text-slate-100 leading-relaxed whitespace-pre-line">
               {result.answer}
@@ -75,7 +75,7 @@ export function SearchPage() {
 
           {result.matches?.length > 0 && (
             <div className="space-y-3">
-              <h2 className="text-sm font-semibold text-slate-300">Referenced Meetings</h2>
+              <h2 className="text-sm font-semibold text-slate-300">{t('search.referencedMeetings')}</h2>
               {result.matches.map((m) => (
                 <div
                   key={m.meetingId}
@@ -90,7 +90,7 @@ export function SearchPage() {
                       to={`/app/meetings/${m.meetingId}`}
                       className="inline-flex items-center gap-1 text-xs font-medium text-indigo-300 hover:text-indigo-200"
                     >
-                      Open Notes
+                      {t('search.openNotes')}
                       <ArrowRight className="w-3.5 h-3.5" />
                     </Link>
                   </div>

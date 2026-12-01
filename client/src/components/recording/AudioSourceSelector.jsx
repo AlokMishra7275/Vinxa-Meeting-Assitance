@@ -1,27 +1,29 @@
 import { Mic, MonitorSpeaker, Layers, Info } from 'lucide-react';
+import { useI18n } from '../../context/I18nContext.jsx';
 
 const SOURCES = [
   {
     id: 'microphone',
-    title: 'Microphone',
-    description: 'Capture speech from your local microphone for in-person or solo voice notes.',
+    titleKey: 'sources.microphoneTitle',
+    descKey: 'sources.microphoneDesc',
     icon: Mic,
   },
   {
     id: 'tab',
-    title: 'Browser Tab',
-    description: 'Record audio from a Google Meet, Zoom Web, or YouTube browser tab via getDisplayMedia.',
+    titleKey: 'sources.tabTitle',
+    descKey: 'sources.tabDesc',
     icon: MonitorSpeaker,
   },
   {
     id: 'combined',
-    title: 'Mic + Browser Tab',
-    description: 'Mix your microphone and a shared browser tab simultaneously using Web Audio API.',
+    titleKey: 'sources.combinedTitle',
+    descKey: 'sources.combinedDesc',
     icon: Layers,
   },
 ];
 
 export function AudioSourceSelector({ value, onChange, disabled }) {
+  const { t } = useI18n();
   return (
     <div className="space-y-3">
       <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
@@ -56,8 +58,8 @@ export function AudioSourceSelector({ value, onChange, disabled }) {
                   {selected && <span className="w-2 h-2 rounded-full bg-indigo-400" />}
                 </span>
               </div>
-              <p className="text-sm font-medium text-white">{src.title}</p>
-              <p className="text-xs text-slate-400 mt-1 leading-relaxed">{src.description}</p>
+              <p className="text-sm font-medium text-white">{t(src.titleKey)}</p>
+              <p className="text-xs text-slate-400 mt-1 leading-relaxed">{t(src.descKey)}</p>
             </button>
           );
         })}
@@ -67,9 +69,7 @@ export function AudioSourceSelector({ value, onChange, disabled }) {
         <div className="flex items-start gap-2.5 px-3.5 py-2.5 rounded-lg bg-sky-500/10 border border-sky-500/20 text-xs text-sky-200">
           <Info className="w-4 h-4 text-sky-400 shrink-0 mt-0.5" />
           <p className="leading-relaxed">
-            <strong>How to share tab audio in Chrome &amp; Edge:</strong> When the browser picker opens,
-            select the <strong>Chrome Tab</strong> / <strong>Edge Tab</strong> option and verify the{' '}
-            <strong>&ldquo;Also share tab audio&rdquo;</strong> toggle at the bottom is switched ON.
+            <strong>{t('sources.tabTipTitle')}</strong> {t('sources.tabTipBody')}
           </p>
         </div>
       )}

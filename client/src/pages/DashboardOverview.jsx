@@ -12,11 +12,13 @@ import {
 } from 'lucide-react';
 import { api } from '../services/api.js';
 import { useAuth } from '../context/AuthContext.jsx';
+import { useI18n } from '../context/I18nContext.jsx';
 import { formatDurationHuman, formatMeetingDate } from '../utils/formatters.js';
 import { StatusBadge } from '../components/ui/StatusBadge.jsx';
 
 export function DashboardOverview() {
   const { user } = useAuth();
+  const { t } = useI18n();
   const [meetings, setMeetings] = useState([]);
   const [stats, setStats] = useState({ totalMeetings: 0, totalDurationSeconds: 0, completedCount: 0 });
   const [loading, setLoading] = useState(true);
@@ -32,7 +34,7 @@ export function DashboardOverview() {
           setStats(data.stats || { totalMeetings: 0, totalDurationSeconds: 0, completedCount: 0 });
         }
       } catch (err) {
-        if (mounted) setError(err.response?.data?.error || 'Could not load dashboard.');
+        if (mounted) setError(err.response?.data?.error || t('dashboard.loadError'));
       } finally {
         if (mounted) setLoading(false);
       }
@@ -51,11 +53,9 @@ export function DashboardOverview() {
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-white">
-            Welcome back, {user?.name?.split(' ')[0] || 'there'}
+            {t('dashboard.welcome', { name: user?.name?.split(' ')[0] || 'there' })}
           </h1>
-          <p className="text-sm text-slate-400 mt-1">
-            Open a tab, start talking, and let Vinxa capture every decision and action item.
-          </p>
+          <p className="text-sm text-slate-400 mt-1">{t('dashboard.subtitle')}</p>
         </div>
 
         <Link
@@ -63,7 +63,7 @@ export function DashboardOverview() {
           className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-medium transition-colors shadow-sm shadow-indigo-500/25 shrink-0"
         >
           <Mic className="w-4 h-4" />
-          Start New Recording
+          {t('dashboard.startNewRecording')}
         </Link>
       </div>
 
@@ -77,7 +77,7 @@ export function DashboardOverview() {
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <div className="p-5 rounded-2xl bg-[#0e1422] border border-white/[0.08]">
           <div className="flex items-center justify-between text-slate-400 text-xs font-medium">
-            <span>Total Meetings</span>
+            <span>{t('dashboard.totalMeetings')}</span>
             <FolderKanban className="w-4 h-4 text-indigo-400" />
           </div>
           <p className="mt-3 text-3xl font-semibold text-white">
@@ -87,7 +87,7 @@ export function DashboardOverview() {
 
         <div className="p-5 rounded-2xl bg-[#0e1422] border border-white/[0.08]">
           <div className="flex items-center justify-between text-slate-400 text-xs font-medium">
-            <span>Total Recording Time</span>
+            <span>{t('dashboard.totalRecordingTime')}</span>
             <Clock className="w-4 h-4 text-sky-400" />
           </div>
           <p className="mt-3 text-3xl font-semibold text-white">
@@ -97,7 +97,7 @@ export function DashboardOverview() {
 
         <div className="p-5 rounded-2xl bg-[#0e1422] border border-white/[0.08]">
           <div className="flex items-center justify-between text-slate-400 text-xs font-medium">
-            <span>Processed Notes</span>
+            <span>{t('dashboard.processedNotes')}</span>
             <FileText className="w-4 h-4 text-emerald-400" />
           </div>
           <p className="mt-3 text-3xl font-semibold text-white">
@@ -110,12 +110,12 @@ export function DashboardOverview() {
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <div className="lg:col-span-2 space-y-4">
           <div className="flex items-center justify-between">
-            <h2 className="text-base font-semibold text-white">Recent Meetings</h2>
+            <h2 className="text-base font-semibold text-white">{t('dashboard.recentMeetings')}</h2>
             <Link
               to="/app/meetings"
               className="text-xs font-medium text-indigo-300 hover:text-indigo-200 inline-flex items-center gap-1"
             >
-              View all
+              {t('dashboard.viewAll')}
               <ArrowRight className="w-3.5 h-3.5" />
             </Link>
           </div>
@@ -134,16 +134,13 @@ export function DashboardOverview() {
               <div className="w-11 h-11 rounded-full bg-indigo-500/15 text-indigo-300 flex items-center justify-center mx-auto">
                 <Mic className="w-5 h-5" />
               </div>
-              <h3 className="text-base font-medium text-white">No meetings recorded yet</h3>
-              <p className="text-sm text-slate-400 max-w-sm mx-auto">
-                Start your first live microphone or browser tab recording to see transcripts and AI
-                meeting notes here.
-              </p>
+              <h3 className="text-base font-medium text-white">{t('dashboard.noMeetingsYet')}</h3>
+              <p className="text-sm text-slate-400 max-w-sm mx-auto">{t('dashboard.noMeetingsDesc')}</p>
               <Link
                 to="/app/record"
                 className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-medium mt-2"
               >
-                Start First Recording
+                {t('dashboard.startFirstRecording')}
               </Link>
             </div>
           ) : (
@@ -169,7 +166,7 @@ export function DashboardOverview() {
                       </span>
                       <span className="inline-flex items-center gap-1">
                         <Users className="w-3.5 h-3.5" />
-                        {m.speakerCount || 0} speakers
+                        {t('dashboard.speakersCount', { count: m.speakerCount || 0 })}
                       </span>
                     </div>
                   </div>
@@ -178,7 +175,7 @@ export function DashboardOverview() {
                     to={`/app/meetings/${m._id}`}
                     className="inline-flex items-center justify-between px-3 py-2 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] text-xs font-medium text-slate-200 transition-colors"
                   >
-                    <span>View Notes</span>
+                    <span>{t('dashboard.viewNotes')}</span>
                     <ArrowRight className="w-3.5 h-3.5 text-slate-400" />
                   </Link>
                 </div>
@@ -189,14 +186,12 @@ export function DashboardOverview() {
 
         {/* Recent Activity & Quick Access */}
         <div className="space-y-4">
-          <h2 className="text-base font-semibold text-white">Recent Activity</h2>
+          <h2 className="text-base font-semibold text-white">{t('dashboard.recentActivity')}</h2>
           <div className="p-5 rounded-2xl bg-[#0e1422] border border-white/[0.08] space-y-4">
             {loading ? (
               <div className="h-40 animate-pulse bg-white/[0.03] rounded-xl" />
             ) : recentMeetings.length === 0 ? (
-              <p className="text-xs text-slate-500">
-                Activity from your recordings, AI summaries, and shared links will appear here.
-              </p>
+              <p className="text-xs text-slate-500">{t('dashboard.noActivityDesc')}</p>
             ) : (
               <div className="space-y-3.5">
                 {recentMeetings.slice(0, 5).map((m) => (
@@ -213,7 +208,7 @@ export function DashboardOverview() {
                         {m.title}
                       </p>
                       <p className="text-[11px] text-slate-500 mt-0.5">
-                        {m.notes?.actionItems?.length || 0} action items ·{' '}
+                        {t('dashboard.actionItemsCount', { count: m.notes?.actionItems?.length || 0 })} ·{' '}
                         {formatMeetingDate(m.startedAt)}
                       </p>
                     </div>

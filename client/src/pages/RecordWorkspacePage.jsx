@@ -11,8 +11,11 @@ import {
   Loader2,
   ShieldAlert,
   RotateCcw,
+  Languages,
+  Info,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.jsx';
+import { useI18n } from '../context/I18nContext.jsx';
 import { createRecordingSocket } from '../services/socket.js';
 import { VinxaAudioEngine, checkBrowserSupport } from '../services/audioEngine.js';
 import { recoveryStore } from '../services/recoveryStore.js';
@@ -20,6 +23,11 @@ import {
   RECORDING_STATES,
   isRecordingActiveState,
 } from '../services/recordingStateMachine.js';
+import {
+  OUTPUT_LANGUAGES,
+  TRANSCRIPT_LANGUAGES,
+  getTranscriptLanguageMeta,
+} from '../utils/languages.js';
 import { formatDuration } from '../utils/formatters.js';
 import { StatusBadge } from '../components/ui/StatusBadge.jsx';
 import { AudioSourceSelector } from '../components/recording/AudioSourceSelector.jsx';
@@ -28,11 +36,18 @@ import { TranscriptFeed } from '../components/recording/TranscriptFeed.jsx';
 
 export function RecordWorkspacePage() {
   const { user } = useAuth();
+  const { t } = useI18n();
   const navigate = useNavigate();
 
   const [title, setTitle] = useState('Team Sync Meeting');
   const [audioSource, setAudioSource] = useState(
     user?.preferences?.defaultAudioSource || 'microphone'
+  );
+  const [transcriptLanguage, setTranscriptLanguage] = useState(
+    user?.preferences?.defaultTranscriptLanguage || 'en'
+  );
+  const [outputLanguage, setOutputLanguage] = useState(
+    user?.preferences?.defaultOutputLanguage || 'same'
   );
   const [status, setStatus] = useState(RECORDING_STATES.IDLE);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
@@ -77,11 +92,13 @@ export function RecordWorkspacePage() {
         meetingId: meetingIdRef.current,
         title,
         audioSource,
+        transcriptLanguage,
+        outputLanguage,
         elapsedSeconds: elapsedRef.current,
         segments,
       });
     }
-  }, [segments, title, audioSource, status]);
+  }, [segments, title, audioSource, transcriptLanguage, outputLanguage, status]);
 
   // Real elapsed timer that ticks only while actively recording
   useEffect(() => {
@@ -171,6 +188,8 @@ export function RecordWorkspacePage() {
             meetingId: meetingIdRef.current,
             title,
             audioSource,
+            transcriptLanguage,
+            outputLanguage,
             timeOffsetSeconds: elapsedRef.current,
             mimeType: audioEngineRef.current?.mimeType || '',
           },
@@ -298,9 +317,7 @@ export function RecordWorkspacePage() {
 
     if (!browserSupport.supported) {
       setStatusSynced(RECORDING_STATES.ERROR);
-      setErrorBanner(
-        'Browser does not support audio recording. Please open Vinxa in desktop Google Chrome or Microsoft Edge.'
-      );
+      setErrorBanner(t('record.errUnsupportedBrowser'));
       return;
     }
 
@@ -323,6 +340,9 @@ export function RecordWorkspacePage() {
         mimeType: acquired.mimeType,
       });
 
+      let activeTxLang = transcriptLanguage;
+      let activeOutLang = outputLanguage;
+
       if (!resumeFromRecovery) {
         meetingIdRef.current = null;
         elapsedRef.current = 0;
@@ -335,6 +355,14 @@ export function RecordWorkspacePage() {
         elapsedRef.current = recoveryCandidate.elapsedSeconds || 0;
         setElapsedSeconds(elapsedRef.current);
         setTitle(recoveryCandidate.title || title);
+        if (recoveryCandidate.transcriptLanguage) {
+          activeTxLang = recoveryCandidate.transcriptLanguage;
+          setTranscriptLanguage(activeTxLang);
+        }
+        if (recoveryCandidate.outputLanguage) {
+          activeOutLang = recoveryCandidate.outputLanguage;
+          setOutputLanguage(activeOutLang);
+        }
         const restored = recoveryCandidate.segments || [];
         seenIdsRef.current = new Set(restored.map((s) => s.segmentId));
         setSegments(restored);
@@ -344,7 +372,7 @@ export function RecordWorkspacePage() {
 
       const sessionAck = await new Promise((resolve, reject) => {
         const timeout = setTimeout(() => {
-          reject(new Error('Unable to connect to Vinxa server (connection timed out).'));
+          reject(new Error(t('record.errConnectTimeout')));
         }, 15000);
 
         socket.once('connect', () => {
@@ -354,13 +382,15 @@ export function RecordWorkspacePage() {
               meetingId: meetingIdRef.current,
               title,
               audioSource,
+              transcriptLanguage: activeTxLang,
+              outputLanguage: activeOutLang,
               timeOffsetSeconds: elapsedRef.current,
               mimeType: acquired.mimeType || '',
             },
             (ack) => {
               clearTimeout(timeout);
               if (!ack?.ok) {
-                reject(new Error(ack?.error || 'Failed to initialize recording session.'));
+                reject(new Error(ack?.error || t('record.errInitFailed')));
                 return;
               }
               meetingIdRef.current = ack.meetingId;
@@ -371,7 +401,7 @@ export function RecordWorkspacePage() {
 
         socket.once('connect_error', (err) => {
           clearTimeout(timeout);
-          reject(new Error(err?.message || 'Unable to connect to Vinxa server.'));
+          reject(new Error(err?.message || t('record.errConnectFailed')));
         });
       });
 
@@ -484,12 +514,13 @@ export function RecordWorkspacePage() {
         {
           meetingId: meetingIdRef.current,
           title,
+          outputLanguage,
           durationSeconds: elapsedRef.current,
           recoveredTranscript: segmentsRef.current,
         },
         (ack) => {
           if (!ack?.ok) {
-            setErrorBanner(ack?.error || 'Failed to finalize meeting notes.');
+            setErrorBanner(ack?.error || t('record.errFinalizeFailed'));
             setStatusSynced(RECORDING_STATES.ERROR);
             return;
           }
@@ -499,12 +530,20 @@ export function RecordWorkspacePage() {
         }
       );
     } else if (meetingIdRef.current) {
-      setErrorBanner(
-        'Connection lost while stopping. Your transcript has been preserved locally for recovery.'
-      );
+      setErrorBanner(t('record.errLostOnStop'));
       setStatusSynced(RECORDING_STATES.ERROR);
     } else {
       setStatusSynced(RECORDING_STATES.IDLE);
+    }
+  };
+
+  const handleOutputLanguageChange = (nextLang) => {
+    setOutputLanguage(nextLang);
+    if (
+      socketRef.current?.connected &&
+      (status === RECORDING_STATES.RECORDING || status === RECORDING_STATES.PAUSED)
+    ) {
+      socketRef.current.emit('update-output-language', { outputLanguage: nextLang });
     }
   };
 
@@ -532,17 +571,19 @@ export function RecordWorkspacePage() {
     !interimSegment &&
     sttState.status === 'connected';
 
+  const selectedTxLangMeta = getTranscriptLanguageMeta(transcriptLanguage);
+
   const sttStatusLabel =
     sttState.status === 'connecting'
-      ? 'Waiting for transcription service...'
+      ? t('record.sttConnecting')
       : sttState.status === 'connected'
-        ? 'Connected'
+        ? t('record.sttConnected')
         : sttState.status === 'unconfigured'
-          ? 'API Key Missing'
+          ? t('record.sttUnconfigured')
           : sttState.status === 'error'
-            ? 'Connection Failed'
+            ? t('record.sttError')
             : sttState.status === 'disconnected'
-              ? 'Disconnected'
+              ? t('record.sttDisconnected')
               : sttState.status;
 
   return (
@@ -554,11 +595,13 @@ export function RecordWorkspacePage() {
             <RotateCcw className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
             <div>
               <p className="text-sm font-medium text-amber-200">
-                Unfinished session found: &ldquo;{recoveryCandidate.title}&rdquo;
+                {t('record.unfinishedTitle', { title: recoveryCandidate.title })}
               </p>
               <p className="text-xs text-amber-300/80 mt-0.5">
-                {recoveryCandidate.segments?.length || 0} transcript segments preserved locally (
-                {formatDuration(recoveryCandidate.elapsedSeconds)}).
+                {t('record.unfinishedDesc', {
+                  count: recoveryCandidate.segments?.length || 0,
+                  duration: formatDuration(recoveryCandidate.elapsedSeconds),
+                })}
               </p>
             </div>
           </div>
@@ -571,14 +614,14 @@ export function RecordWorkspacePage() {
               }}
               className="px-3 py-1.5 rounded-lg text-xs font-medium text-slate-300 hover:bg-white/5"
             >
-              Discard
+              {t('record.discard')}
             </button>
             <button
               type="button"
               onClick={() => handleStartRecording(true)}
               className="px-3.5 py-1.5 rounded-lg text-xs font-medium bg-amber-500 hover:bg-amber-400 text-slate-950 transition-colors"
             >
-              Resume &amp; Recover
+              {t('record.resumeRecover')}
             </button>
           </div>
         </div>
@@ -590,13 +633,13 @@ export function RecordWorkspacePage() {
           <div className="flex items-center gap-2.5 text-xs sm:text-sm text-rose-200">
             <span className="w-2.5 h-2.5 rounded-full bg-rose-500 animate-rec-dot shrink-0" />
             <span>
-              <strong>Recording is active.</strong> Audio from{' '}
+              <strong>{t('record.recordingActivePrefix')}</strong>{' '}
               {audioSource === 'combined'
-                ? 'your microphone and browser tab'
+                ? t('record.recordingActiveCombined')
                 : audioSource === 'tab'
-                  ? 'the shared browser tab'
-                  : 'your microphone'}{' '}
-              is being captured. You can pause or stop at any time.
+                  ? t('record.recordingActiveTab')
+                  : t('record.recordingActiveMic')}{' '}
+              {t('record.recordingActiveSuffix')}
             </span>
           </div>
         </div>
@@ -614,7 +657,7 @@ export function RecordWorkspacePage() {
               onClick={handleResetFromError}
               className="px-3 py-1 rounded-lg text-xs font-medium bg-white/10 hover:bg-white/15 text-white shrink-0"
             >
-              Dismiss
+              {t('record.dismiss')}
             </button>
           )}
         </div>
@@ -626,8 +669,8 @@ export function RecordWorkspacePage() {
           <span>
             {sttState.message ||
               (sttState.status === 'unconfigured'
-                ? 'Deepgram API key is missing on the server.'
-                : 'Transcription service disconnected.')}
+                ? t('record.errMissingSttKey')
+                : t('record.errSttDisconnected'))}
           </span>
         </div>
       )}
@@ -637,7 +680,7 @@ export function RecordWorkspacePage() {
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           <div className="flex-1 min-w-0">
             <label htmlFor="meeting-title" className="block text-xs font-medium text-slate-400 mb-1.5">
-              Meeting Title
+              {t('record.meetingTitle')}
             </label>
             <input
               id="meeting-title"
@@ -646,7 +689,7 @@ export function RecordWorkspacePage() {
               onChange={(e) => setTitle(e.target.value)}
               onBlur={handleTitleBlur}
               disabled={status === RECORDING_STATES.PROCESSING || status === RECORDING_STATES.STOPPING}
-              placeholder="e.g. Product Architecture Review"
+              placeholder={t('record.titlePlaceholder')}
               className="w-full px-3.5 py-2.5 rounded-lg bg-[#090d16] border border-white/[0.1] text-white placeholder-slate-500 text-base font-medium focus:outline-none focus:border-indigo-500/60"
             />
           </div>
@@ -666,7 +709,7 @@ export function RecordWorkspacePage() {
                 className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-medium transition-colors shadow-sm shadow-indigo-500/25 cursor-pointer"
               >
                 <Mic className="w-4 h-4" />
-                Start Recording
+                {t('record.startRecording')}
               </button>
             )}
 
@@ -677,7 +720,7 @@ export function RecordWorkspacePage() {
                 className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-indigo-600/70 text-white text-sm font-medium cursor-wait"
               >
                 <Loader2 className="w-4 h-4 animate-spin" />
-                Connecting...
+                {t('record.connecting')}
               </button>
             )}
 
@@ -689,7 +732,7 @@ export function RecordWorkspacePage() {
                   className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 border border-amber-500/30 text-sm font-medium transition-colors cursor-pointer"
                 >
                   <Pause className="w-4 h-4" />
-                  Pause
+                  {t('record.pause')}
                 </button>
                 <button
                   type="button"
@@ -697,7 +740,7 @@ export function RecordWorkspacePage() {
                   className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-sm font-medium transition-colors cursor-pointer"
                 >
                   <Square className="w-4 h-4 fill-current" />
-                  Stop &amp; Generate Notes
+                  {t('record.stopAndGenerate')}
                 </button>
               </>
             )}
@@ -710,7 +753,7 @@ export function RecordWorkspacePage() {
                   className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-medium transition-colors cursor-pointer"
                 >
                   <Play className="w-4 h-4" />
-                  Resume
+                  {t('record.resume')}
                 </button>
                 <button
                   type="button"
@@ -718,7 +761,7 @@ export function RecordWorkspacePage() {
                   className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-sm font-medium transition-colors cursor-pointer"
                 >
                   <Square className="w-4 h-4 fill-current" />
-                  Stop &amp; Generate Notes
+                  {t('record.stopAndGenerate')}
                 </button>
               </>
             )}
@@ -727,12 +770,72 @@ export function RecordWorkspacePage() {
               <div className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-indigo-500/15 text-indigo-200 border border-indigo-500/30 text-sm font-medium">
                 <Loader2 className="w-4 h-4 animate-spin" />
                 {status === RECORDING_STATES.STOPPING
-                  ? 'Finalizing Audio...'
-                  : 'Generating AI Meeting Notes...'}
+                  ? t('record.finalizingAudio')
+                  : t('record.generatingNotes')}
               </div>
             )}
           </div>
         </div>
+
+        {/* Language Configuration Row */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
+          <div>
+            <label
+              htmlFor="transcript-language"
+              className="flex items-center gap-1.5 text-xs font-medium text-slate-400 mb-1.5"
+            >
+              <Languages className="w-3.5 h-3.5 text-indigo-400" />
+              {t('record.speechLanguage')}
+            </label>
+            <select
+              id="transcript-language"
+              value={transcriptLanguage}
+              onChange={(e) => setTranscriptLanguage(e.target.value)}
+              disabled={isSessionActive || status === RECORDING_STATES.PROCESSING}
+              className="w-full px-3.5 py-2.5 rounded-lg bg-[#090d16] border border-white/[0.1] text-sm text-white focus:outline-none focus:border-indigo-500/60 disabled:opacity-60 disabled:cursor-not-allowed"
+            >
+              {TRANSCRIPT_LANGUAGES.map((lang) => (
+                <option key={lang.code} value={lang.code}>
+                  {lang.label}
+                  {lang.nativeLabel !== lang.label && lang.code !== 'auto'
+                    ? ` (${lang.nativeLabel})`
+                    : ''}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label
+              htmlFor="output-language"
+              className="flex items-center gap-1.5 text-xs font-medium text-slate-400 mb-1.5"
+            >
+              <Languages className="w-3.5 h-3.5 text-sky-400" />
+              {t('record.aiOutputLanguage')}
+            </label>
+            <select
+              id="output-language"
+              value={outputLanguage}
+              onChange={(e) => handleOutputLanguageChange(e.target.value)}
+              disabled={status === RECORDING_STATES.PROCESSING || status === RECORDING_STATES.STOPPING}
+              className="w-full px-3.5 py-2.5 rounded-lg bg-[#090d16] border border-white/[0.1] text-sm text-white focus:outline-none focus:border-indigo-500/60 disabled:opacity-60"
+            >
+              {OUTPUT_LANGUAGES.map((lang) => (
+                <option key={lang.code} value={lang.code}>
+                  {lang.label}
+                  {lang.nativeLabel !== lang.label ? ` (${lang.nativeLabel})` : ''}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        {selectedTxLangMeta?.note && (
+          <div className="flex items-start gap-2.5 px-3.5 py-2.5 rounded-lg bg-indigo-500/10 border border-indigo-500/20 text-xs text-indigo-200">
+            <Info className="w-4 h-4 text-indigo-400 shrink-0 mt-0.5" />
+            <p className="leading-relaxed">{selectedTxLangMeta.note}</p>
+          </div>
+        )}
 
         {/* Audio source selection (locked once recording begins) */}
         <AudioSourceSelector
@@ -752,11 +855,15 @@ export function RecordWorkspacePage() {
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
             <div className="flex flex-wrap items-center gap-4">
               <span>
-                Source:{' '}
+                {t('record.sourceLabel')}{' '}
                 <strong className="text-slate-200 capitalize">
-                  {audioSource === 'combined' ? 'Mic + Browser Tab' : audioSource}
+                  {audioSource === 'combined' ? t('sources.combinedTitle') : audioSource === 'tab' ? t('sources.tabTitle') : t('sources.microphoneTitle')}
                 </strong>
                 {sourceInfo.micLabel && ` (${sourceInfo.micLabel})`}
+              </span>
+              <span>
+                {t('record.languageLabel')}{' '}
+                <strong className="text-indigo-300">{selectedTxLangMeta.label}</strong>
               </span>
               {sourceInfo.tabLabel && (
                 <span>
@@ -775,17 +882,17 @@ export function RecordWorkspacePage() {
                 {socketState === 'connected' ? (
                   <>
                     <Wifi className="w-3.5 h-3.5 text-emerald-400" />
-                    <span className="text-emerald-300">Stream connected</span>
+                    <span className="text-emerald-300">{t('record.streamConnected')}</span>
                   </>
                 ) : socketState === 'reconnecting' ? (
                   <>
                     <Loader2 className="w-3.5 h-3.5 text-amber-400 animate-spin" />
-                    <span className="text-amber-300">Reconnecting...</span>
+                    <span className="text-amber-300">{t('record.reconnecting')}</span>
                   </>
                 ) : (
                   <>
                     <WifiOff className="w-3.5 h-3.5 text-slate-500" />
-                    <span>Standby</span>
+                    <span>{t('record.standby')}</span>
                   </>
                 )}
               </span>

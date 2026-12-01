@@ -1,5 +1,6 @@
 import WebSocket from 'ws';
 import { env } from '../config/env.js';
+import { resolveDeepgramLanguageConfig } from '../config/languages.js';
 
 export function formatTimestamp(totalSeconds) {
   const safeSeconds = Math.max(0, Math.floor(Number(totalSeconds) || 0));
@@ -68,10 +69,20 @@ export function parseDeepgramResult(data, { meetingId, timeOffsetSeconds = 0 } =
  * Real-time Deepgram streaming WebSocket session for containerized WebM/Opus or Ogg/Opus audio chunks.
  */
 export class DeepgramStreamSession {
-  constructor({ meetingId, timeOffsetSeconds = 0, mimeType = '', onTranscript, onStatus, onError }) {
+  constructor({
+    meetingId,
+    timeOffsetSeconds = 0,
+    mimeType = '',
+    language = 'en',
+    onTranscript,
+    onStatus,
+    onError,
+  }) {
     this.meetingId = meetingId;
     this.timeOffsetSeconds = timeOffsetSeconds;
     this.mimeType = mimeType;
+    this.language = language;
+    this.languageConfig = resolveDeepgramLanguageConfig(language);
     this.onTranscript = onTranscript;
     this.onStatus = onStatus;
     this.onError = onError;
@@ -115,9 +126,10 @@ export class DeepgramStreamSession {
       this._resolveReady = resolve;
     });
 
+    const langCfg = this.languageConfig || resolveDeepgramLanguageConfig('en');
     const params = new URLSearchParams({
-      model: 'nova-2',
-      language: 'en',
+      model: langCfg.deepgramModel || 'nova-3',
+      language: langCfg.deepgramLanguage || 'en',
       smart_format: 'true',
       punctuate: 'true',
       diarize: 'true',
@@ -130,7 +142,7 @@ export class DeepgramStreamSession {
     const url = `wss://api.deepgram.com/v1/listen?${params.toString()}`;
     this.onStatus?.('connecting');
     console.log(
-      `[Deepgram] Connecting live stream (meeting: ${this.meetingId}, mimeType: ${this.mimeType || 'auto'})`
+      `[Deepgram] Connecting live stream (meeting: ${this.meetingId}, model: ${langCfg.deepgramModel}, language: ${langCfg.deepgramLanguage}, selected: ${langCfg.code}, mimeType: ${this.mimeType || 'auto'})`
     );
 
     this.ws = new WebSocket(url, {
@@ -182,13 +194,29 @@ export class DeepgramStreamSession {
     });
 
     this.ws.on('unexpected-response', (_req, res) => {
-      const msg = `Deepgram connection rejected (HTTP ${res.statusCode} ${res.statusMessage || ''}). Check DEEPGRAM_API_KEY.`;
-      console.error('[Deepgram]', msg);
-      this.hasFailed = true;
-      this.pendingChunks = [];
-      const err = { code: 'STT_AUTH_ERROR', message: msg };
-      this.onError?.(err);
-      this._settleReady({ ready: false, ...err });
+      let rawBody = '';
+      res.on('data', (chunk) => {
+        rawBody += chunk.toString();
+      });
+      res.on('end', () => {
+        let providerDetail = '';
+        try {
+          const parsedErr = JSON.parse(rawBody);
+          providerDetail = parsedErr?.err_msg || parsedErr?.message || '';
+        } catch {
+          providerDetail = rawBody.slice(0, 160);
+        }
+        const msg =
+          res.statusCode === 400 && providerDetail
+            ? `Deepgram rejected language/model configuration (${this.languageConfig?.label || this.language}): ${providerDetail}`
+            : `Deepgram connection rejected (HTTP ${res.statusCode} ${res.statusMessage || ''}). ${providerDetail || 'Check DEEPGRAM_API_KEY.'}`;
+        console.error('[Deepgram]', msg);
+        this.hasFailed = true;
+        this.pendingChunks = [];
+        const err = { code: res.statusCode === 400 ? 'STT_UNSUPPORTED_LANGUAGE' : 'STT_AUTH_ERROR', message: msg };
+        this.onError?.(err);
+        this._settleReady({ ready: false, ...err });
+      });
     });
 
     this.ws.on('error', (err) => {

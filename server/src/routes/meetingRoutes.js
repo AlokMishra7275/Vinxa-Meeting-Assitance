@@ -4,6 +4,7 @@ import { Router } from 'express';
 import { Meeting } from '../models/Meeting.js';
 import { requireAuth } from '../middleware/auth.js';
 import { generateMeetingNotes, searchMeetingsWithAI } from '../services/aiService.js';
+import { normalizeOutputLanguage } from '../config/languages.js';
 
 const router = Router();
 
@@ -155,7 +156,7 @@ router.patch('/:id', async (req, res) => {
   }
 });
 
-// Regenerate AI notes from saved transcript
+// Regenerate AI notes from saved transcript (optionally in a different output language)
 router.post('/:id/regenerate', async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.id)) {
     return res.status(400).json({ error: 'Invalid meeting ID.' });
@@ -166,7 +167,16 @@ router.post('/:id/regenerate', async (req, res) => {
       return res.status(404).json({ error: 'Meeting not found.' });
     }
 
-    const generated = await generateMeetingNotes(meeting.transcript || [], meeting.title);
+    const requestedOutputLanguage = req.body?.outputLanguage
+      ? normalizeOutputLanguage(req.body.outputLanguage)
+      : meeting.outputLanguage || 'same';
+
+    const generated = await generateMeetingNotes(meeting.transcript || [], meeting.title, {
+      transcriptLanguage: meeting.transcriptLanguage || 'en',
+      outputLanguage: requestedOutputLanguage,
+    });
+
+    meeting.outputLanguage = requestedOutputLanguage;
     meeting.notes = generated;
     meeting.status = 'completed';
     meeting.errorMessage = generated.providerUsed === 'unconfigured'

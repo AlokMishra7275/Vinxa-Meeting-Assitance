@@ -36,6 +36,19 @@ const userSchema = new mongoose.Schema(
         type: Boolean,
         default: true,
       },
+      interfaceLanguage: {
+        type: String,
+        enum: ['en', 'hi'],
+        default: 'en',
+      },
+      defaultTranscriptLanguage: {
+        type: String,
+        default: 'en',
+      },
+      defaultOutputLanguage: {
+        type: String,
+        default: 'same',
+      },
     },
   },
   { timestamps: true }

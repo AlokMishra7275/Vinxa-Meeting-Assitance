@@ -17,8 +17,11 @@ import {
   CheckCircle2,
   Loader2,
   AlertCircle,
+  Languages,
 } from 'lucide-react';
 import { api } from '../services/api.js';
+import { useI18n } from '../context/I18nContext.jsx';
+import { OUTPUT_LANGUAGES, formatLanguageDisplay } from '../utils/languages.js';
 import {
   formatDurationHuman,
   formatMeetingDateTime,
@@ -30,6 +33,7 @@ import { exportMeetingToPdf } from '../components/notes/pdfExport.js';
 
 export function MeetingNotesPage() {
   const { id } = useParams();
+  const { t } = useI18n();
   const [meeting, setMeeting] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -37,6 +41,7 @@ export function MeetingNotesPage() {
   const [draft, setDraft] = useState(null);
   const [saving, setSaving] = useState(false);
   const [regenerating, setRegenerating] = useState(false);
+  const [selectedOutputLanguage, setSelectedOutputLanguage] = useState('same');
   const [copied, setCopied] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
 
@@ -44,13 +49,16 @@ export function MeetingNotesPage() {
     try {
       const { data } = await api.get(`/meetings/${id}`);
       setMeeting(data.meeting);
+      if (data.meeting?.outputLanguage) {
+        setSelectedOutputLanguage(data.meeting.outputLanguage);
+      }
       setError('');
     } catch (err) {
-      setError(err.response?.data?.error || 'Failed to load meeting notes.');
+      setError(err.response?.data?.error || t('notes.loadFailed'));
     } finally {
       setLoading(false);
     }
-  }, [id]);
+  }, [id, t]);
 
   useEffect(() => {
     fetchMeeting();
@@ -117,14 +125,21 @@ export function MeetingNotesPage() {
     }
   };
 
-  const handleRegenerate = async () => {
+  const handleRegenerate = async (overrideLanguage) => {
+    const targetLang =
+      typeof overrideLanguage === 'string' ? overrideLanguage : selectedOutputLanguage;
     setRegenerating(true);
     setError('');
     try {
-      const { data } = await api.post(`/meetings/${id}/regenerate`);
+      const { data } = await api.post(`/meetings/${id}/regenerate`, {
+        outputLanguage: targetLang,
+      });
       setMeeting(data.meeting);
+      if (data.meeting?.outputLanguage) {
+        setSelectedOutputLanguage(data.meeting.outputLanguage);
+      }
     } catch (err) {
-      setError(err.response?.data?.error || 'Failed to regenerate AI notes.');
+      setError(err.response?.data?.error || t('notes.regenerateFailed'));
     } finally {
       setRegenerating(false);
     }
@@ -205,7 +220,7 @@ export function MeetingNotesPage() {
             className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-400 hover:text-white transition-colors"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
-            Return to Dashboard
+            {t('notes.returnToDashboard')}
           </Link>
 
           {isEditing ? (
@@ -233,8 +248,29 @@ export function MeetingNotesPage() {
             </span>
             <span className="inline-flex items-center gap-1.5">
               <Users className="w-3.5 h-3.5" />
-              {meeting.speakerCount || notes.participants?.length || 0} speakers
+              {t('dashboard.speakersCount', {
+                count: meeting.speakerCount || notes.participants?.length || 0,
+              })}
             </span>
+            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-white/[0.04] border border-white/[0.08] text-slate-300">
+              <Languages className="w-3 h-3 text-indigo-400" />
+              {t('notes.transcriptLanguageBadge', {
+                lang: formatLanguageDisplay(meeting.transcriptLanguage || 'en'),
+              })}
+            </span>
+            {(notes.outputLanguage || meeting.outputLanguage) && (
+              <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-white/[0.04] border border-white/[0.08] text-slate-300">
+                {t('notes.outputLanguageBadge', {
+                  lang: formatLanguageDisplay(
+                    notes.outputLanguage && notes.outputLanguage !== 'same'
+                      ? notes.outputLanguage
+                      : meeting.outputLanguage === 'same'
+                        ? meeting.transcriptLanguage || 'en'
+                        : meeting.outputLanguage
+                  ),
+                })}
+              </span>
+            )}
           </div>
         </div>
 
@@ -246,7 +282,7 @@ export function MeetingNotesPage() {
                 onClick={() => setIsEditing(false)}
                 className="px-3.5 py-2 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-slate-300 text-xs font-medium"
               >
-                Cancel
+                {t('notes.cancel')}
               </button>
               <button
                 type="button"
@@ -255,7 +291,7 @@ export function MeetingNotesPage() {
                 className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium"
               >
                 {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
-                Save Changes
+                {t('notes.saveChanges')}
               </button>
             </>
           ) : (
@@ -266,7 +302,7 @@ export function MeetingNotesPage() {
                 className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-slate-200 text-xs font-medium transition-colors"
               >
                 <Edit3 className="w-3.5 h-3.5" />
-                Edit Notes
+                {t('notes.editNotes')}
               </button>
               <button
                 type="button"
@@ -274,7 +310,7 @@ export function MeetingNotesPage() {
                 className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-slate-200 text-xs font-medium transition-colors"
               >
                 {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                {copied ? 'Copied' : 'Copy Notes'}
+                {copied ? t('notes.copied') : t('notes.copyNotes')}
               </button>
               <button
                 type="button"
@@ -282,28 +318,43 @@ export function MeetingNotesPage() {
                 className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-slate-200 text-xs font-medium transition-colors"
               >
                 <Download className="w-3.5 h-3.5" />
-                Download PDF
+                {t('notes.downloadPdf')}
               </button>
-              <button
-                type="button"
-                disabled={regenerating}
-                onClick={handleRegenerate}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-slate-200 text-xs font-medium transition-colors"
-              >
-                {regenerating ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <Sparkles className="w-3.5 h-3.5 text-indigo-400" />
-                )}
-                Regenerate AI
-              </button>
+              <div className="inline-flex items-center rounded-lg bg-white/[0.05] border border-white/[0.08] overflow-hidden">
+                <select
+                  aria-label={t('notes.outputLanguageLabel')}
+                  value={selectedOutputLanguage}
+                  disabled={regenerating}
+                  onChange={(e) => setSelectedOutputLanguage(e.target.value)}
+                  className="bg-transparent px-2.5 py-2 text-xs text-slate-200 focus:outline-none border-r border-white/[0.08]"
+                >
+                  {OUTPUT_LANGUAGES.map((lang) => (
+                    <option key={lang.code} value={lang.code} className="bg-[#0e1422] text-white">
+                      {lang.label}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  disabled={regenerating}
+                  onClick={() => handleRegenerate(selectedOutputLanguage)}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 hover:bg-white/[0.08] text-slate-200 text-xs font-medium transition-colors cursor-pointer disabled:opacity-60"
+                >
+                  {regenerating ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-3.5 h-3.5 text-indigo-400" />
+                  )}
+                  {regenerating ? t('notes.regenerating') : t('notes.regenerateAi')}
+                </button>
+              </div>
               <button
                 type="button"
                 onClick={() => setShareOpen(true)}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium transition-colors"
               >
                 <Share2 className="w-3.5 h-3.5" />
-                Share Notes
+                {t('notes.shareNotes')}
               </button>
             </>
           )}
@@ -316,10 +367,10 @@ export function MeetingNotesPage() {
           <button
             type="button"
             disabled={regenerating}
-            onClick={handleRegenerate}
+            onClick={() => handleRegenerate(selectedOutputLanguage)}
             className="px-3 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-100 font-medium shrink-0 cursor-pointer disabled:opacity-50"
           >
-            {regenerating ? 'Retrying...' : 'Retry AI'}
+            {regenerating ? t('notes.regenerating') : t('notes.retryAi')}
           </button>
         </div>
       )}
@@ -332,7 +383,7 @@ export function MeetingNotesPage() {
           <button
             type="button"
             disabled={regenerating}
-            onClick={handleRegenerate}
+            onClick={() => handleRegenerate(selectedOutputLanguage)}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-100 font-medium shrink-0 cursor-pointer disabled:opacity-50"
           >
             {regenerating ? (
@@ -340,7 +391,7 @@ export function MeetingNotesPage() {
             ) : (
               <Sparkles className="w-3.5 h-3.5" />
             )}
-            {regenerating ? 'Generating...' : 'Regenerate AI Notes'}
+            {regenerating ? t('notes.regenerating') : t('notes.regenerateAiNotes')}
           </button>
         </div>
       )}
@@ -348,7 +399,7 @@ export function MeetingNotesPage() {
       {(meeting.status === 'processing' || regenerating) && (
         <div className="p-4 rounded-xl bg-indigo-500/10 border border-indigo-500/25 flex items-center gap-3 text-sm text-indigo-200">
           <Loader2 className="w-4 h-4 animate-spin text-indigo-400" />
-          Vinxa AI is analyzing your transcript and extracting decisions, action items, and deadlines...
+          {t('notes.generatingBanner')}
         </div>
       )}
 
@@ -358,7 +409,7 @@ export function MeetingNotesPage() {
           {/* 1. Meeting Summary */}
           <section className="p-5 rounded-2xl bg-[#0e1422] border border-white/[0.08] space-y-2.5">
             <h2 className="text-sm font-semibold text-white uppercase tracking-wider">
-              1. Meeting Summary
+              {t('notes.sectionSummary')}
             </h2>
             {isEditing ? (
               <textarea
@@ -369,7 +420,7 @@ export function MeetingNotesPage() {
               />
             ) : (
               <p className="text-sm text-slate-300 leading-relaxed">
-                {notes.summary || 'No summary generated yet.'}
+                {notes.summary || t('notes.noSummary')}
               </p>
             )}
           </section>
@@ -378,7 +429,7 @@ export function MeetingNotesPage() {
           <section className="p-5 rounded-2xl bg-[#0e1422] border border-white/[0.08] space-y-3">
             <div className="flex items-center justify-between">
               <h2 className="text-sm font-semibold text-white uppercase tracking-wider">
-                2. Key Discussion Points
+                {t('notes.sectionKeyPoints')}
               </h2>
               {isEditing && (
                 <button
@@ -386,7 +437,7 @@ export function MeetingNotesPage() {
                   onClick={() => setDraft((d) => ({ ...d, keyPoints: [...d.keyPoints, ''] }))}
                   className="inline-flex items-center gap-1 text-xs text-indigo-300 hover:text-indigo-200"
                 >
-                  <Plus className="w-3.5 h-3.5" /> Add point
+                  <Plus className="w-3.5 h-3.5" /> {t('notes.addPoint')}
                 </button>
               )}
             </div>
@@ -429,7 +480,7 @@ export function MeetingNotesPage() {
                 ))}
               </ul>
             ) : (
-              <p className="text-sm text-slate-500">No key discussion points extracted.</p>
+              <p className="text-sm text-slate-500">{t('notes.noKeyPoints')}</p>
             )}
           </section>
 
@@ -437,7 +488,7 @@ export function MeetingNotesPage() {
           <section className="p-5 rounded-2xl bg-[#0e1422] border border-white/[0.08] space-y-3">
             <div className="flex items-center justify-between">
               <h2 className="text-sm font-semibold text-white uppercase tracking-wider">
-                3. Decisions Made
+                {t('notes.sectionDecisions')}
               </h2>
               {isEditing && (
                 <button
@@ -445,7 +496,7 @@ export function MeetingNotesPage() {
                   onClick={() => setDraft((d) => ({ ...d, decisions: [...d.decisions, ''] }))}
                   className="inline-flex items-center gap-1 text-xs text-indigo-300 hover:text-indigo-200"
                 >
-                  <Plus className="w-3.5 h-3.5" /> Add decision
+                  <Plus className="w-3.5 h-3.5" /> {t('notes.addDecision')}
                 </button>
               )}
             </div>
@@ -492,7 +543,7 @@ export function MeetingNotesPage() {
                 ))}
               </ul>
             ) : (
-              <p className="text-sm text-slate-500">No explicit decisions were recorded.</p>
+              <p className="text-sm text-slate-500">{t('notes.noDecisions')}</p>
             )}
           </section>
 
@@ -500,7 +551,7 @@ export function MeetingNotesPage() {
           <section className="p-5 rounded-2xl bg-[#0e1422] border border-white/[0.08] space-y-3">
             <div className="flex items-center justify-between">
               <h2 className="text-sm font-semibold text-white uppercase tracking-wider">
-                4. Action Items
+                {t('notes.sectionActionItems')}
               </h2>
               {isEditing && (
                 <button
@@ -516,7 +567,7 @@ export function MeetingNotesPage() {
                   }
                   className="inline-flex items-center gap-1 text-xs text-indigo-300 hover:text-indigo-200"
                 >
-                  <Plus className="w-3.5 h-3.5" /> Add action item
+                  <Plus className="w-3.5 h-3.5" /> {t('notes.addActionItem')}
                 </button>
               )}
             </div>
@@ -604,10 +655,16 @@ export function MeetingNotesPage() {
                       </p>
                       <div className="flex flex-wrap items-center gap-3 text-xs text-slate-400">
                         <span>
-                          Owner: <strong className="text-slate-200">{item.assignee || 'Unassigned'}</strong>
+                          {t('notes.ownerLabel')}{' '}
+                          <strong className="text-slate-200">
+                            {item.assignee || t('notes.unassigned')}
+                          </strong>
                         </span>
                         <span>
-                          Deadline: <strong className="text-slate-200">{item.deadline || 'Unspecified'}</strong>
+                          {t('notes.deadlineLabel')}{' '}
+                          <strong className="text-slate-200">
+                            {item.deadline || t('notes.unspecified')}
+                          </strong>
                         </span>
                       </div>
                     </div>
@@ -629,7 +686,7 @@ export function MeetingNotesPage() {
                 ))}
               </div>
             ) : (
-              <p className="text-sm text-slate-500">No action items identified.</p>
+              <p className="text-sm text-slate-500">{t('notes.noActionItems')}</p>
             )}
           </section>
 
@@ -637,7 +694,7 @@ export function MeetingNotesPage() {
           <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
             <section className="p-5 rounded-2xl bg-[#0e1422] border border-white/[0.08] space-y-3">
               <h2 className="text-sm font-semibold text-white uppercase tracking-wider">
-                5. Deadlines
+                {t('notes.sectionDeadlines')}
               </h2>
               {notes.deadlines?.length ? (
                 <ul className="space-y-2 text-sm">
@@ -648,19 +705,19 @@ export function MeetingNotesPage() {
                     >
                       <span className="text-slate-200">{d.item}</span>
                       <span className="text-xs font-mono text-amber-300 shrink-0">
-                        {d.date || 'Unspecified'}
+                        {d.date || t('notes.unspecified')}
                       </span>
                     </li>
                   ))}
                 </ul>
               ) : (
-                <p className="text-sm text-slate-500">No deadlines specified.</p>
+                <p className="text-sm text-slate-500">{t('notes.noDeadlines')}</p>
               )}
             </section>
 
             <section className="p-5 rounded-2xl bg-[#0e1422] border border-white/[0.08] space-y-3">
               <h2 className="text-sm font-semibold text-white uppercase tracking-wider">
-                6. Participants
+                {t('notes.sectionParticipants')}
               </h2>
               {notes.participants?.length ? (
                 <div className="flex flex-wrap gap-2">
@@ -678,7 +735,7 @@ export function MeetingNotesPage() {
                   })}
                 </div>
               ) : (
-                <p className="text-sm text-slate-500">Unspecified</p>
+                <p className="text-sm text-slate-500">{t('notes.noParticipants')}</p>
               )}
             </section>
           </div>
@@ -687,7 +744,7 @@ export function MeetingNotesPage() {
         {/* Right Column: 7. Full Transcript */}
         <section className="p-5 rounded-2xl bg-[#0e1422] border border-white/[0.08] flex flex-col max-h-[820px]">
           <h2 className="text-sm font-semibold text-white uppercase tracking-wider mb-3">
-            7. Full Transcript ({meeting.transcript?.length || 0})
+            {t('notes.sectionTranscript', { count: meeting.transcript?.length || 0 })}
           </h2>
 
           <div className="flex-1 overflow-y-auto space-y-3 pr-1">
@@ -710,7 +767,7 @@ export function MeetingNotesPage() {
                 );
               })
             ) : (
-              <p className="text-sm text-slate-500">No transcript segments captured.</p>
+              <p className="text-sm text-slate-500">{t('notes.noTranscript')}</p>
             )}
           </div>
         </section>

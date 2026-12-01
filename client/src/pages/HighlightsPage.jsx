@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Sparkles, ArrowUpRight } from 'lucide-react';
 import { api } from '../services/api.js';
+import { useI18n } from '../context/I18nContext.jsx';
 import { formatMeetingDate, getSpeakerColor } from '../utils/formatters.js';
 
 const CATEGORY_BADGES = {
@@ -12,6 +13,7 @@ const CATEGORY_BADGES = {
 };
 
 export function HighlightsPage() {
+  const { t } = useI18n();
   const [highlights, setHighlights] = useState([]);
   const [loading, setLoading] = useState(true);
 
@@ -30,10 +32,8 @@ export function HighlightsPage() {
   return (
     <div className="space-y-6">
       <div>
-        <h1 className="text-2xl font-semibold tracking-tight text-white">Highlights</h1>
-        <p className="text-sm text-slate-400 mt-1">
-          Notable quotes, decisions, and pivotal moments extracted across your meetings.
-        </p>
+        <h1 className="text-2xl font-semibold tracking-tight text-white">{t('highlights.title')}</h1>
+        <p className="text-sm text-slate-400 mt-1">{t('highlights.subtitle')}</p>
       </div>
 
       {loading ? (
@@ -45,10 +45,8 @@ export function HighlightsPage() {
       ) : highlights.length === 0 ? (
         <div className="p-10 rounded-2xl bg-[#0e1422] border border-dashed border-white/[0.1] text-center space-y-2">
           <Sparkles className="w-7 h-7 text-indigo-400 mx-auto" />
-          <p className="text-sm font-medium text-white">No highlights extracted yet</p>
-          <p className="text-xs text-slate-400">
-            Complete a recording with AI notes enabled to see key moments surfaced here.
-          </p>
+          <p className="text-sm font-medium text-white">{t('highlights.emptyTitle')}</p>
+          <p className="text-xs text-slate-400">{t('highlights.emptyDesc')}</p>
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">

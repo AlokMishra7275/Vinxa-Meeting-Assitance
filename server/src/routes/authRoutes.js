@@ -1,6 +1,11 @@
 import { Router } from 'express';
 import { User } from '../models/User.js';
 import { requireAuth, requireDatabase, signAuthToken } from '../middleware/auth.js';
+import {
+  INTERFACE_LANGUAGES,
+  normalizeOutputLanguage,
+  normalizeTranscriptLanguage,
+} from '../config/languages.js';
 
 const router = Router();
 
@@ -83,7 +88,15 @@ router.get('/me', requireAuth, async (req, res) => {
 
 router.patch('/preferences', requireAuth, async (req, res) => {
   try {
-    const { name, defaultAudioSource, autoScrollTranscript, autoGenerateNotes } = req.body || {};
+    const {
+      name,
+      defaultAudioSource,
+      autoScrollTranscript,
+      autoGenerateNotes,
+      interfaceLanguage,
+      defaultTranscriptLanguage,
+      defaultOutputLanguage,
+    } = req.body || {};
     const updates = {};
     if (typeof name === 'string' && name.trim().length >= 2) {
       updates.name = name.trim().slice(0, 80);
@@ -96,6 +109,17 @@ router.patch('/preferences', requireAuth, async (req, res) => {
     }
     if (typeof autoGenerateNotes === 'boolean') {
       updates['preferences.autoGenerateNotes'] = autoGenerateNotes;
+    }
+    if (INTERFACE_LANGUAGES.includes(interfaceLanguage)) {
+      updates['preferences.interfaceLanguage'] = interfaceLanguage;
+    }
+    if (typeof defaultTranscriptLanguage === 'string') {
+      updates['preferences.defaultTranscriptLanguage'] = normalizeTranscriptLanguage(
+        defaultTranscriptLanguage
+      );
+    }
+    if (typeof defaultOutputLanguage === 'string') {
+      updates['preferences.defaultOutputLanguage'] = normalizeOutputLanguage(defaultOutputLanguage);
     }
 
     const user = await User.findByIdAndUpdate(req.user.id, { $set: updates }, { new: true }).lean();

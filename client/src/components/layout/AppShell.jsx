@@ -13,18 +13,20 @@ import {
 } from 'lucide-react';
 import { BrandLogo } from '../ui/BrandLogo.jsx';
 import { useAuth } from '../../context/AuthContext.jsx';
+import { useI18n } from '../../context/I18nContext.jsx';
 
 const NAV_ITEMS = [
-  { to: '/app', label: 'Overview', icon: LayoutDashboard, end: true },
-  { to: '/app/meetings', label: 'My Meetings', icon: FolderKanban },
-  { to: '/app/record', label: 'Record Meeting', icon: Mic, accent: true },
-  { to: '/app/highlights', label: 'Highlights', icon: Sparkles },
-  { to: '/app/search', label: 'AI Meeting Search', icon: Search },
-  { to: '/app/settings', label: 'Settings', icon: Settings },
+  { to: '/app', labelKey: 'nav.overview', icon: LayoutDashboard, end: true },
+  { to: '/app/meetings', labelKey: 'nav.meetings', icon: FolderKanban },
+  { to: '/app/record', labelKey: 'nav.record', icon: Mic, accent: true },
+  { to: '/app/highlights', labelKey: 'nav.highlights', icon: Sparkles },
+  { to: '/app/search', labelKey: 'nav.search', icon: Search },
+  { to: '/app/settings', labelKey: 'nav.settings', icon: Settings },
 ];
 
 export function AppShell() {
   const { user, logout } = useAuth();
+  const { t } = useI18n();
   const navigate = useNavigate();
   const [mobileOpen, setMobileOpen] = useState(false);
 
@@ -68,7 +70,7 @@ export function AppShell() {
               }
             >
               <Icon className={`w-4 h-4 shrink-0 ${item.accent ? 'text-indigo-400' : ''}`} />
-              <span>{item.label}</span>
+              <span>{t(item.labelKey)}</span>
             </NavLink>
           );
         })}
@@ -83,7 +85,7 @@ export function AppShell() {
           <button
             type="button"
             onClick={handleLogout}
-            title="Sign out"
+            title={t('nav.signOut')}
             className="p-1.5 rounded-md text-slate-400 hover:text-rose-300 hover:bg-rose-500/10 transition-colors"
           >
             <LogOut className="w-4 h-4" />

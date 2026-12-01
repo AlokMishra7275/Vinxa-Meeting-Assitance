@@ -69,6 +69,16 @@ const meetingSchema = new mongoose.Schema(
       enum: ['microphone', 'tab', 'combined'],
       default: 'microphone',
     },
+    transcriptLanguage: {
+      type: String,
+      default: 'en',
+      trim: true,
+    },
+    outputLanguage: {
+      type: String,
+      default: 'same',
+      trim: true,
+    },
     status: {
       type: String,
       enum: ['recording', 'paused', 'processing', 'completed', 'failed'],
@@ -108,6 +118,7 @@ const meetingSchema = new mongoose.Schema(
       followUpTopics: { type: [String], default: [] },
       generatedAt: { type: Date, default: null },
       providerUsed: { type: String, default: null },
+      outputLanguage: { type: String, default: null },
     },
     share: {
       enabled: { type: Boolean, default: false },

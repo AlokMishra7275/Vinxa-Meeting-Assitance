@@ -1,6 +1,7 @@
 import { GoogleGenAI } from '@google/genai';
 import OpenAI from 'openai';
 import { env, getProviderReadiness } from '../config/env.js';
+import { resolveAiOutputInstruction } from '../config/languages.js';
 
 const MAX_TRANSCRIPT_CHARS = 120000;
 const AI_REQUEST_TIMEOUT_MS = 25000;
@@ -47,26 +48,39 @@ export function buildFormattedTranscript(transcriptSegments = []) {
   return `${full.slice(0, headBudget)}\n\n[... middle transcript omitted for length ...]\n\n${full.slice(-tailBudget)}`;
 }
 
-export function buildMeetingExtractionPrompt(title, formattedTranscript) {
+export function buildMeetingExtractionPrompt(
+  title,
+  formattedTranscript,
+  { transcriptLanguage = 'en', outputLanguage = 'same' } = {}
+) {
+  const { instruction: outputLangInstruction } = resolveAiOutputInstruction(
+    outputLanguage,
+    transcriptLanguage
+  );
+
   return `You are Vinxa's AI Meeting Intelligence engine. Analyze the following meeting transcript strictly and produce structured meeting notes.
 
-CRITICAL GROUNDING RULES:
+CRITICAL GROUNDING & LANGUAGE RULES:
 1. Only include facts, decisions, action items, deadlines, and participants explicitly supported by the transcript.
 2. NEVER invent decisions, speakers, task owners, or deadlines that are absent from the transcript.
 3. If an action item's owner is unclear or not mentioned, set "assignee" to "Unassigned" (or null).
 4. If a deadline is not mentioned, set "deadline" to "Unspecified" (or null).
 5. If no decisions were made, return an empty array for "decisions".
 6. If no deadlines were stated, return an empty array for "deadlines".
-7. Return ONLY raw valid JSON with NO markdown code fences or commentary.
+7. Write ALL generated values ("summary", "keyPoints", "decisions", "actionItems[].task", "deadlines[].item", "highlights[].text") in ${outputLangInstruction}. Keep JSON keys in English exactly as shown below.
+8. If the transcript is in a different language from ${outputLangInstruction}, translate the extracted notes accurately into ${outputLangInstruction} while preserving the original meaning, person names, technical terms, and product names.
+9. Return ONLY raw valid JSON with NO markdown code fences or commentary.
 
 Meeting Title: ${title || 'Untitled Meeting'}
+Transcript Language Setting: ${transcriptLanguage}
+Required Output Language: ${outputLangInstruction}
 
 Transcript:
 ${formattedTranscript}
 
 Return ONLY valid JSON matching this exact structure:
 {
-  "summary": "Concise 2-4 sentence summary strictly grounded in the transcript.",
+  "summary": "Concise 2-4 sentence summary strictly grounded in the transcript, written in ${outputLangInstruction}.",
   "keyPoints": ["Key discussion point 1", "Key discussion point 2"],
   "decisions": ["Explicit decision made"],
   "actionItems": [
@@ -88,7 +102,7 @@ Return ONLY valid JSON matching this exact structure:
   "highlights": [
     {
       "speaker": "Speaker 1",
-      "text": "Exact notable quote or insight from the transcript",
+      "text": "Notable quote or insight from the transcript",
       "timestampLabel": "00:00:04",
       "category": "decision"
     }
@@ -321,9 +335,14 @@ async function callConfiguredModel(prompt) {
   }
 }
 
-export async function generateMeetingNotes(transcriptSegments = [], meetingTitle = 'Untitled Meeting') {
+export async function generateMeetingNotes(
+  transcriptSegments = [],
+  meetingTitle = 'Untitled Meeting',
+  { transcriptLanguage = 'en', outputLanguage = 'same' } = {}
+) {
   const cleanSegments = deduplicateTranscriptSegments(transcriptSegments);
   const uniqueSpeakers = [...new Set(cleanSegments.map((s) => s.speaker).filter(Boolean))];
+  const { targetCode } = resolveAiOutputInstruction(outputLanguage, transcriptLanguage);
 
   if (cleanSegments.length === 0) {
     return {
@@ -336,11 +355,15 @@ export async function generateMeetingNotes(transcriptSegments = [], meetingTitle
       highlights: [],
       generatedAt: new Date(),
       providerUsed: 'none',
+      outputLanguage: targetCode,
     };
   }
 
   const formattedTranscript = buildFormattedTranscript(cleanSegments);
-  const prompt = buildMeetingExtractionPrompt(meetingTitle, formattedTranscript);
+  const prompt = buildMeetingExtractionPrompt(meetingTitle, formattedTranscript, {
+    transcriptLanguage,
+    outputLanguage,
+  });
 
   try {
     const { text, providerUsed } = await callConfiguredModel(prompt);
@@ -350,6 +373,7 @@ export async function generateMeetingNotes(transcriptSegments = [], meetingTitle
       ...normalized,
       generatedAt: new Date(),
       providerUsed,
+      outputLanguage: targetCode,
     };
   } catch (err) {
     if (err.message === 'NO_AI_PROVIDER_CONFIGURED') {
@@ -364,6 +388,7 @@ export async function generateMeetingNotes(transcriptSegments = [], meetingTitle
         highlights: [],
         generatedAt: new Date(),
         providerUsed: 'unconfigured',
+        outputLanguage: targetCode,
       };
     }
     throw err;
