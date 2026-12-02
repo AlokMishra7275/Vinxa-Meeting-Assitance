@@ -406,7 +406,7 @@ export function registerRecordingSocket(io) {
           segmentId: payload.segmentId ? String(payload.segmentId) : null,
           startSeconds: Math.max(0, Number(payload.startSeconds) || 0),
           timestampLabel: String(payload.timestampLabel || '00:00:00').trim(),
-          category: ['decision', 'action', 'key_point', 'question'].includes(payload.category)
+          category: ['decision', 'action', 'commitment', 'key_point', 'discussion', 'risk', 'blocker', 'question'].includes(payload.category)
             ? payload.category
             : 'key_point',
           isManual: true,

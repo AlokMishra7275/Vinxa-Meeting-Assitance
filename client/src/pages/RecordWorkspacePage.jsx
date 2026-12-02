@@ -1019,6 +1019,10 @@ export function RecordWorkspacePage() {
               <option value="key_point">Key Point</option>
               <option value="decision">Decision</option>
               <option value="action">Action</option>
+              <option value="commitment">Commitment</option>
+              <option value="discussion">Discussion</option>
+              <option value="risk">Risk</option>
+              <option value="blocker">Blocker</option>
               <option value="question">Question</option>
             </select>
             <input
@@ -1046,6 +1050,22 @@ export function RecordWorkspacePage() {
             </div>
           </form>
         )}
+
+        {highlightsSaved.length > 0 &&
+          (status === RECORDING_STATES.RECORDING || status === RECORDING_STATES.PAUSED) && (
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              <span className="text-amber-300 font-medium">Live Bookmarks:</span>
+              {highlightsSaved.slice(-4).map((hl, idx) => (
+                <span
+                  key={hl._id || idx}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/15 border border-amber-500/30 text-amber-200"
+                >
+                  <span className="font-mono">[{hl.timestampLabel}]</span>
+                  <span className="truncate max-w-[180px]">{hl.note || hl.text}</span>
+                </span>
+              ))}
+            </div>
+          )}
 
         {/* Language & Template Configuration Row */}
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-1">

@@ -153,7 +153,7 @@ router.get('/', async (req, res) => {
 // Aggregated cross-meeting Action Items Tracker
 router.get('/action-items', async (req, res) => {
   try {
-    const { status = '', priority = '', assignee = '', q = '' } = req.query;
+    const { status = '', priority = '', assignee = '', deadline = '', q = '' } = req.query;
     const meetings = await Meeting.find({ ownerId: req.user.id })
       .sort({ createdAt: -1 })
       .select('title startedAt notes.actionItems')
@@ -174,10 +174,18 @@ router.get('/action-items', async (req, res) => {
 
     const qLower = String(q).trim().toLowerCase();
     const assigneeLower = String(assignee).trim().toLowerCase();
+    const deadlineFilter = String(deadline).trim().toLowerCase();
     const filtered = items.filter((item) => {
       if (status && item.status !== status) return false;
       if (priority && (item.priority || 'medium') !== priority) return false;
       if (assigneeLower && !(item.assignee || '').toLowerCase().includes(assigneeLower)) return false;
+      if (deadlineFilter === 'specified') {
+        const dl = String(item.deadline || '').trim().toLowerCase();
+        if (!dl || dl === 'unspecified') return false;
+      } else if (deadlineFilter === 'unspecified') {
+        const dl = String(item.deadline || '').trim().toLowerCase();
+        if (dl && dl !== 'unspecified') return false;
+      }
       if (
         qLower &&
         !`${item.task} ${item.description || ''} ${item.meetingTitle} ${item.assignee}`
@@ -223,20 +231,30 @@ router.get('/highlights', async (req, res) => {
   }
 });
 
-// AI-powered search across user's meetings
+// AI-powered search across ALL accessible user's meetings via cursor + pagination
 router.post('/search', async (req, res) => {
   try {
-    const { query } = req.body || {};
+    const { query, page = 1, pageSize = 6 } = req.body || {};
     if (!query || !String(query).trim()) {
       return res.status(400).json({ error: 'Search query is required.' });
     }
 
-    const meetings = await Meeting.find({ ownerId: req.user.id })
+    const meetings = [];
+    const cursor = Meeting.find({ ownerId: req.user.id })
       .sort({ createdAt: -1 })
-      .limit(60)
-      .lean();
+      .select('title startedAt createdAt durationSeconds transcriptLanguage template notes transcript')
+      .lean()
+      .cursor();
 
-    const result = await searchMeetingsWithAI(query, meetings);
+    for await (const doc of cursor) {
+      meetings.push(doc);
+    }
+
+    const result = await searchMeetingsWithAI(query, meetings, {
+      page,
+      pageSize,
+      totalMeetingsScanned: meetings.length,
+    });
     return res.json(result);
   } catch (err) {
     console.error('[Meetings] Search error:', err);
@@ -524,7 +542,7 @@ router.post('/:id/highlights', async (req, res) => {
       segmentId: body.segmentId ? String(body.segmentId) : null,
       startSeconds: Math.max(0, Number(body.startSeconds) || 0),
       timestampLabel: String(body.timestampLabel || '00:00:00').trim(),
-      category: ['decision', 'action', 'key_point', 'question'].includes(body.category)
+      category: ['decision', 'action', 'commitment', 'key_point', 'discussion', 'risk', 'blocker', 'question'].includes(body.category)
         ? body.category
         : 'key_point',
       isManual: true,
@@ -568,15 +586,53 @@ router.post('/:id/translate', async (req, res) => {
     if (!meeting) return res.status(404).json({ error: 'Meeting not found.' });
 
     const targetLanguage = normalizeTranscriptLanguage(req.body?.targetLanguage || 'en');
-    const translation = await translateTranscriptSegments(meeting.transcript || [], targetLanguage);
+    const segmentId = req.body?.segmentId ? String(req.body.segmentId) : null;
+    const translation = await translateTranscriptSegments(meeting.transcript || [], targetLanguage, {
+      segmentId,
+    });
 
-    const existing = (meeting.translations || []).filter(
-      (t) => t.targetLanguage !== translation.targetLanguage
+    if (segmentId && translation.segments.length === 0) {
+      return res.status(404).json({ error: 'Transcript segment not found.' });
+    }
+
+    let finalTranslation = translation;
+    if (segmentId) {
+      const existingEntry = (meeting.translations || []).find(
+        (t) => t.targetLanguage === translation.targetLanguage
+      );
+      const baseSegments = existingEntry
+        ? (existingEntry.segments || []).map((s) => (typeof s.toObject === 'function' ? s.toObject() : s))
+        : [];
+      const updatedSeg = translation.segments[0];
+      const mergedMap = new Map(baseSegments.map((s) => [String(s.segmentId), s]));
+      mergedMap.set(String(updatedSeg.segmentId), updatedSeg);
+
+      // Preserve transcript order when building cached translation segments
+      const ordered = [];
+      for (const tSeg of meeting.transcript || []) {
+        const hit = mergedMap.get(String(tSeg.segmentId));
+        if (hit) ordered.push(hit);
+      }
+      for (const [k, v] of mergedMap.entries()) {
+        if (!ordered.some((o) => String(o.segmentId) === k)) ordered.push(v);
+      }
+
+      finalTranslation = {
+        targetLanguage: translation.targetLanguage,
+        targetLabel: translation.targetLabel,
+        translatedAt: new Date(),
+        providerUsed: translation.providerUsed,
+        segments: ordered,
+      };
+    }
+
+    const others = (meeting.translations || []).filter(
+      (t) => t.targetLanguage !== finalTranslation.targetLanguage
     );
-    meeting.translations = [...existing, translation];
+    meeting.translations = [...others, finalTranslation];
     await meeting.save();
 
-    return res.json({ translation, meeting });
+    return res.json({ translation: finalTranslation, meeting });
   } catch (err) {
     console.error('[Meetings] Translation error:', err?.message || err);
     return res.status(500).json({ error: `Translation failed: ${err.message}` });

@@ -112,14 +112,74 @@ Return ONLY valid JSON matching this exact structure:
   "highlights": [
     {
       "speaker": "Speaker 1",
-      "text": "Notable quote or insight from the transcript",
+      "text": "Notable decision, commitment, key discussion point, risk, blocker, or unresolved question from the transcript",
       "timestampLabel": "00:00:04",
       "category": "decision"
     }
   ]
 }
 For "actionItems[].priority", use only "low", "medium", or "high".
-For "highlights.category", use only one of: "decision", "action", "key_point", "question".`;
+For "highlights", extract important decisions, commitments, major discussion moments, risks, blockers, key points, actions, and unresolved questions, matching each "timestampLabel" strictly to an exact [HH:MM:SS] timestamp present in the transcript above.
+For "highlights[].category", use only one of: "decision", "action", "commitment", "key_point", "discussion", "risk", "blocker", "question".`;
+}
+
+const VALID_HIGHLIGHT_CATEGORIES = new Set([
+  'decision',
+  'action',
+  'commitment',
+  'key_point',
+  'discussion',
+  'risk',
+  'blocker',
+  'question',
+]);
+
+function matchHighlightToTranscriptSegment(highlight, transcriptSegments = []) {
+  if (!Array.isArray(transcriptSegments) || transcriptSegments.length === 0) {
+    return null;
+  }
+
+  const rawLabel = cleanOptionalLabel(highlight?.timestampLabel, '');
+  const rawText = String(highlight?.text || '').trim().toLowerCase();
+  const textTerms = rawText.split(/\s+/).filter((w) => w.length > 3);
+
+  const sameTimestamp = rawLabel
+    ? transcriptSegments.filter((seg) => String(seg.timestampLabel || '').trim() === rawLabel)
+    : [];
+  if (sameTimestamp.length === 1) {
+    return sameTimestamp[0];
+  }
+  if (sameTimestamp.length > 1 && textTerms.length > 0) {
+    let best = sameTimestamp[0];
+    let bestHits = -1;
+    for (const seg of sameTimestamp) {
+      const segText = String(seg.text || '').toLowerCase();
+      const hits = textTerms.filter((t) => segText.includes(t)).length;
+      if (hits > bestHits) {
+        bestHits = hits;
+        best = seg;
+      }
+    }
+    return best;
+  }
+
+  if (textTerms.length > 0) {
+    let bestSeg = null;
+    let bestScore = 0;
+    for (const seg of transcriptSegments) {
+      const segText = String(seg.text || '').toLowerCase();
+      const hits = textTerms.filter((t) => segText.includes(t)).length;
+      if (hits > bestScore) {
+        bestScore = hits;
+        bestSeg = seg;
+      }
+    }
+    if (bestSeg && bestScore > 0) {
+      return bestSeg;
+    }
+  }
+
+  return null;
 }
 
 function cleanOptionalLabel(value, fallback) {
@@ -136,7 +196,6 @@ export function normalizeExtractedNotes(parsed, transcriptSegments = []) {
     ...new Set(transcriptSegments.map((s) => s.speaker).filter(Boolean)),
   ];
 
-  const validCategories = new Set(['decision', 'action', 'key_point', 'question']);
   const rawKeyPoints = Array.isArray(parsed?.keyPoints)
     ? parsed.keyPoints
     : Array.isArray(parsed?.keyDiscussionPoints)
@@ -182,12 +241,20 @@ export function normalizeExtractedNotes(parsed, transcriptSegments = []) {
     highlights: Array.isArray(parsed?.highlights)
       ? parsed.highlights
           .filter((h) => h && typeof h.text === 'string' && h.text.trim())
-          .map((h) => ({
-            speaker: cleanOptionalLabel(h.speaker, 'Speaker 1'),
-            text: h.text.trim(),
-            timestampLabel: cleanOptionalLabel(h.timestampLabel, '00:00:00'),
-            category: validCategories.has(h.category) ? h.category : 'key_point',
-          }))
+          .map((h) => {
+            const matchedSeg = matchHighlightToTranscriptSegment(h, transcriptSegments);
+            const fallbackTimestamp =
+              transcriptSegments.length > 0 ? '00:00:00' : cleanOptionalLabel(h.timestampLabel, '00:00:00');
+            return {
+              speaker: cleanOptionalLabel(h.speaker || matchedSeg?.speaker, 'Speaker 1'),
+              text: h.text.trim(),
+              segmentId: matchedSeg?.segmentId || null,
+              startSeconds: Number(matchedSeg?.startSeconds) || 0,
+              timestampLabel: matchedSeg?.timestampLabel || fallbackTimestamp,
+              category: VALID_HIGHLIGHT_CATEGORIES.has(h.category) ? h.category : 'key_point',
+              isManual: false,
+            };
+          })
       : [],
   };
 }
@@ -467,14 +534,33 @@ function extractSearchTerms(query) {
 /**
  * Translates transcript segments separately without ever altering the original transcript.
  */
-export async function translateTranscriptSegments(transcriptSegments = [], targetLanguage = 'en') {
+export function chunkArray(items = [], size = 50) {
+  const safeSize = Math.max(1, Number(size) || 50);
+  const chunks = [];
+  for (let i = 0; i < items.length; i += safeSize) {
+    chunks.push(items.slice(i, i + safeSize));
+  }
+  return chunks;
+}
+
+export async function translateTranscriptSegments(
+  transcriptSegments = [],
+  targetLanguage = 'en',
+  { segmentId = null, _callModel = null } = {}
+) {
   const cleanSegments = deduplicateTranscriptSegments(transcriptSegments);
   const targetMeta = resolveDeepgramLanguageConfig(targetLanguage);
+  const targetCode = targetMeta?.code || targetLanguage;
   const targetLabel = targetMeta?.label || 'English';
+  const targetInstruction = targetMeta?.aiLanguageInstruction || `${targetLabel} (${targetCode})`;
 
-  if (cleanSegments.length === 0) {
+  const targetSegments = segmentId
+    ? cleanSegments.filter((s, idx) => String(s.segmentId || `seg-${idx}`) === String(segmentId))
+    : cleanSegments;
+
+  if (targetSegments.length === 0) {
     return {
-      targetLanguage: targetMeta?.code || targetLanguage,
+      targetLanguage: targetCode,
       targetLabel,
       translatedAt: new Date(),
       providerUsed: 'none',
@@ -482,14 +568,20 @@ export async function translateTranscriptSegments(transcriptSegments = [], targe
     };
   }
 
-  const bounded = cleanSegments.slice(0, 120);
-  const payload = bounded.map((s) => ({
-    segmentId: s.segmentId,
-    text: s.text,
-  }));
+  const runModel = typeof _callModel === 'function' ? _callModel : callConfiguredModel;
+  const batches = chunkArray(targetSegments, 50);
+  const byId = new Map();
+  let lastProviderUsed = 'none';
 
-  const prompt = `Translate each transcript segment accurately into ${targetLabel} (${targetMeta?.code || targetLanguage}).
-Preserve technical terms, product names, and personal names cleanly. Keep every segmentId unchanged.
+  for (const batch of batches) {
+    const payload = batch.map((s) => ({
+      segmentId: s.segmentId,
+      text: s.text,
+    }));
+
+    const prompt = `Translate each transcript segment accurately into ${targetInstruction}.
+Target Language: ${targetLabel} (${targetCode}).
+Preserve technical terms, product names, numbers, and personal names cleanly. Keep every segmentId unchanged.
 Return ONLY valid JSON:
 {
   "translations": [
@@ -500,21 +592,24 @@ Return ONLY valid JSON:
 Segments:
 ${JSON.stringify(payload)}`;
 
-  const { text, providerUsed } = await callConfiguredModel(prompt);
-  const parsed = parseJsonResponse(text);
-  const byId = new Map(
-    (Array.isArray(parsed?.translations) ? parsed.translations : []).map((row) => [
-      String(row?.segmentId || ''),
-      String(row?.translatedText || '').trim(),
-    ])
-  );
+    const { text, providerUsed } = await runModel(prompt);
+    lastProviderUsed = providerUsed || lastProviderUsed;
+    const parsed = parseJsonResponse(text);
+    for (const row of Array.isArray(parsed?.translations) ? parsed.translations : []) {
+      const id = String(row?.segmentId || '');
+      const translated = String(row?.translatedText || '').trim();
+      if (id && translated) {
+        byId.set(id, translated);
+      }
+    }
+  }
 
   return {
-    targetLanguage: targetMeta?.code || targetLanguage,
+    targetLanguage: targetCode,
     targetLabel,
     translatedAt: new Date(),
-    providerUsed,
-    segments: bounded.map((s, idx) => {
+    providerUsed: lastProviderUsed,
+    segments: targetSegments.map((s, idx) => {
       const segId = String(s.segmentId || `seg-${idx}`);
       return {
         segmentId: segId,
@@ -527,15 +622,78 @@ ${JSON.stringify(payload)}`;
   };
 }
 
-export async function searchMeetingsWithAI(query, meetings = []) {
+const NUMBER_WORDS = {
+  one: 1,
+  two: 2,
+  three: 3,
+  four: 4,
+  five: 5,
+  six: 6,
+  seven: 7,
+  eight: 8,
+  nine: 9,
+  ten: 10,
+};
+
+function extractRecencyCount(query) {
+  const lower = String(query || '').toLowerCase();
+  const explicitMatch = lower.match(
+    /\b(?:last|latest|recent|past)\s+(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\b/
+  );
+  if (explicitMatch) {
+    const token = explicitMatch[1];
+    const n = NUMBER_WORDS[token] || Number(token);
+    if (Number.isFinite(n) && n > 0) return Math.min(10, n);
+  }
+  if (/\b(?:last|latest|most recent)\s+meeting\b/.test(lower)) {
+    return 1;
+  }
+  if (/\b(?:recent|latest)\s+meetings\b/.test(lower)) {
+    return 3;
+  }
+  return 0;
+}
+
+export async function searchMeetingsWithAI(
+  query,
+  meetings = [],
+  { page = 1, pageSize = 6, totalMeetingsScanned = null } = {}
+) {
   const cleanQuery = String(query || '').trim();
+  const safePage = Math.max(1, Number(page) || 1);
+  const safePageSize = Math.min(20, Math.max(1, Number(pageSize) || 6));
+  const scannedCount =
+    totalMeetingsScanned !== null && totalMeetingsScanned !== undefined
+      ? Number(totalMeetingsScanned)
+      : meetings.length;
+
   if (!cleanQuery) {
-    return { answer: '', matches: [], citations: [] };
+    return {
+      answer: '',
+      matches: [],
+      citations: [],
+      pagination: {
+        page: safePage,
+        pageSize: safePageSize,
+        totalMatches: 0,
+        totalPages: 0,
+        totalMeetingsScanned: scannedCount,
+        hasMore: false,
+      },
+    };
   }
 
   const terms = extractSearchTerms(cleanQuery);
+  const recencyCount = extractRecencyCount(cleanQuery);
+  const sortedByDate = [...meetings].sort(
+    (a, b) => new Date(b.startedAt || b.createdAt || 0) - new Date(a.startedAt || a.createdAt || 0)
+  );
 
-  const scored = meetings
+  const recencyIds = new Set(
+    recencyCount > 0 ? sortedByDate.slice(0, recencyCount).map((m) => String(m._id)) : []
+  );
+
+  const scoredAll = sortedByDate
     .map((m) => {
       const haystack = [
         m.title || '',
@@ -543,7 +701,7 @@ export async function searchMeetingsWithAI(query, meetings = []) {
         ...(m.notes?.decisions || []),
         ...(m.notes?.keyPoints || []),
         ...(m.notes?.participants || []),
-        ...(m.notes?.highlights || []).map((h) => `${h.text} ${h.note || ''}`),
+        ...(m.notes?.highlights || []).map((h) => `${h.text} ${h.note || ''} ${h.category || ''}`),
         ...(m.notes?.deadlines || []).map((d) => `${d.item} ${d.date} ${d.owner}`),
         ...(m.notes?.actionItems || []).map(
           (a) => `${a.task} ${a.description || ''} ${a.assignee} ${a.deadline} ${a.status}`
@@ -559,18 +717,42 @@ export async function searchMeetingsWithAI(query, meetings = []) {
       }
 
       const matchingSegments = (m.transcript || [])
-        .filter((seg) => terms.some((term) => seg.text.toLowerCase().includes(term)))
+        .filter((seg) => terms.some((term) => String(seg.text || '').toLowerCase().includes(term)))
         .slice(0, 5);
 
-      if (matchingSegments.length > 0) score += 1;
+      const matchingHighlights = (m.notes?.highlights || [])
+        .filter((h) =>
+          terms.some((term) => `${h.text} ${h.note || ''}`.toLowerCase().includes(term))
+        )
+        .slice(0, 3);
 
-      return { meeting: m, score, matchingSegments };
+      if (matchingSegments.length > 0) score += 2;
+      if (matchingHighlights.length > 0) score += 1;
+      if (recencyIds.has(String(m._id))) score += 10;
+
+      return { meeting: m, score, matchingSegments, matchingHighlights };
     })
-    .filter((item) => item.score > 0 || meetings.length <= 5)
-    .sort((a, b) => b.score - a.score)
-    .slice(0, 8);
+    .filter((item) => (recencyCount > 0 ? recencyIds.has(String(item.meeting._id)) : item.score > 0))
+    .sort((a, b) => {
+      if (recencyCount > 0) {
+        return (
+          new Date(b.meeting.startedAt || b.meeting.createdAt || 0) -
+          new Date(a.meeting.startedAt || a.meeting.createdAt || 0)
+        );
+      }
+      if (b.score !== a.score) return b.score - a.score;
+      return (
+        new Date(b.meeting.startedAt || b.meeting.createdAt || 0) -
+        new Date(a.meeting.startedAt || a.meeting.createdAt || 0)
+      );
+    });
 
-  const matches = scored.map(({ meeting, matchingSegments }) => ({
+  const totalMatches = scoredAll.length;
+  const totalPages = Math.ceil(totalMatches / safePageSize);
+  const startIdx = (safePage - 1) * safePageSize;
+  const pagedScored = scoredAll.slice(startIdx, startIdx + safePageSize);
+
+  const matches = pagedScored.map(({ meeting, matchingSegments }) => ({
     meetingId: String(meeting._id),
     title: meeting.title,
     startedAt: meeting.startedAt,
@@ -579,32 +761,56 @@ export async function searchMeetingsWithAI(query, meetings = []) {
     matchingSegments,
   }));
 
-  const citations = scored.flatMap(({ meeting, matchingSegments }) =>
-    matchingSegments.map((seg) => ({
+  const citations = pagedScored.flatMap(({ meeting, matchingSegments, matchingHighlights }) => {
+    if (matchingSegments.length > 0) {
+      return matchingSegments.map((seg) => ({
+        meetingId: String(meeting._id),
+        title: meeting.title,
+        startedAt: meeting.startedAt,
+        segmentId: seg.segmentId || null,
+        timestampLabel: seg.timestampLabel || '00:00:00',
+        speaker: seg.speaker || 'Speaker 1',
+        excerpt: seg.text,
+        sourceType: 'transcript',
+      }));
+    }
+    return matchingHighlights.map((h) => ({
       meetingId: String(meeting._id),
       title: meeting.title,
       startedAt: meeting.startedAt,
-      segmentId: seg.segmentId || null,
-      timestampLabel: seg.timestampLabel || '00:00:00',
-      speaker: seg.speaker || 'Speaker 1',
-      excerpt: seg.text,
-    }))
-  );
+      segmentId: h.segmentId || null,
+      timestampLabel: h.timestampLabel || '00:00:00',
+      speaker: h.speaker || 'Speaker 1',
+      excerpt: h.note ? `${h.text} (${h.note})` : h.text,
+      sourceType: 'highlight',
+    }));
+  });
+
+  const pagination = {
+    page: safePage,
+    pageSize: safePageSize,
+    totalMatches,
+    totalPages,
+    totalMeetingsScanned: scannedCount,
+    hasMore: safePage < totalPages,
+  };
 
   const { aiProvider } = getProviderReadiness();
-  if (!aiProvider || scored.length === 0) {
+  if (!aiProvider || scoredAll.length === 0) {
     return {
       answer:
-        scored.length > 0
-          ? `Found ${matches.length} meeting(s) matching "${cleanQuery}".`
+        scoredAll.length > 0
+          ? `Found ${totalMatches} meeting(s) matching "${cleanQuery}".`
           : `No supporting evidence found in your recorded meetings for "${cleanQuery}".`,
       matches,
       citations,
+      pagination,
       providerUsed: 'keyword',
     };
   }
 
-  const contextBlock = scored
+  const aiPool = scoredAll.slice(0, 8);
+  const contextBlock = aiPool
     .map(({ meeting, matchingSegments }) => {
       const segmentPool =
         matchingSegments.length > 0 ? matchingSegments : (meeting.transcript || []).slice(0, 50);
@@ -619,6 +825,7 @@ export async function searchMeetingsWithAI(query, meetings = []) {
 Summary: ${meeting.notes?.summary || 'N/A'}
 Participants: ${(meeting.notes?.participants || []).join(', ') || 'Unspecified'}
 Decisions: ${(meeting.notes?.decisions || []).join('; ') || 'None'}
+Highlights: ${(meeting.notes?.highlights || []).map((h) => `[${h.timestampLabel} ${h.category}] ${h.text}${h.note ? ` (Note: ${h.note})` : ''}`).join('; ') || 'None'}
 Deadlines: ${(meeting.notes?.deadlines || []).map((d) => `${d.item} (${d.date}, Owner: ${d.owner})`).join('; ') || 'None'}
 Action Items: ${(meeting.notes?.actionItems || []).map((a) => `${a.task} (Owner: ${a.assignee}, Due: ${a.deadline}, Priority: ${a.priority || 'medium'}, Status: ${a.status})`).join('; ') || 'None'}
 Transcript Excerpt:
@@ -630,7 +837,7 @@ ${allLines.join('\n')}`;
 
 Question: ${cleanQuery}
 
-Meeting Records:
+Meeting Records (scanned ${scannedCount} total meetings, top ${aiPool.length} relevant below):
 ${contextBlock}
 
 Return valid JSON:
@@ -642,16 +849,18 @@ Return valid JSON:
     const { text, providerUsed } = await callConfiguredModel(prompt);
     const parsed = parseJsonResponse(text);
     return {
-      answer: parsed?.answer || `Found ${matches.length} relevant meeting(s).`,
+      answer: parsed?.answer || `Found ${totalMatches} relevant meeting(s).`,
       matches,
       citations,
+      pagination,
       providerUsed,
     };
   } catch {
     return {
-      answer: `Found ${matches.length} meeting(s) matching "${cleanQuery}".`,
+      answer: `Found ${totalMatches} meeting(s) matching "${cleanQuery}".`,
       matches,
       citations,
+      pagination,
       providerUsed: 'keyword-fallback',
     };
   }

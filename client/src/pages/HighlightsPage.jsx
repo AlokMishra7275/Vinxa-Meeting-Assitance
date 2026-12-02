@@ -8,7 +8,11 @@ import { formatMeetingDate, getSpeakerColor } from '../utils/formatters.js';
 const CATEGORY_BADGES = {
   decision: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
   action: 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30',
+  commitment: 'bg-violet-500/15 text-violet-300 border-violet-500/30',
   key_point: 'bg-sky-500/15 text-sky-300 border-sky-500/30',
+  discussion: 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30',
+  risk: 'bg-orange-500/15 text-orange-300 border-orange-500/30',
+  blocker: 'bg-rose-500/15 text-rose-300 border-rose-500/30',
   question: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
 };
 
@@ -60,11 +64,22 @@ export function HighlightsPage() {
               >
                 <div className="space-y-2.5">
                   <div className="flex items-center justify-between gap-2">
-                    <span
-                      className={`px-2 py-0.5 rounded-md text-[11px] font-medium border capitalize ${catClass}`}
-                    >
-                      {(h.category || 'key_point').replace('_', ' ')}
-                    </span>
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span
+                        className={`px-2 py-0.5 rounded-md text-[11px] font-medium border capitalize ${catClass}`}
+                      >
+                        {(h.category || 'key_point').replace('_', ' ')}
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded-md text-[10px] font-medium border ${
+                          h.isManual
+                            ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                            : 'bg-white/[0.04] text-slate-400 border-white/[0.08]'
+                        }`}
+                      >
+                        {h.isManual ? 'Manual Bookmark' : 'AI Highlight'}
+                      </span>
+                    </div>
                     <span className="font-mono text-xs text-slate-500">[{h.timestampLabel}]</span>
                   </div>
 

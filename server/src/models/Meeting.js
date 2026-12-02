@@ -74,7 +74,7 @@ const highlightSchema = new mongoose.Schema(
     timestampLabel: { type: String, default: '00:00:00' },
     category: {
       type: String,
-      enum: ['decision', 'action', 'key_point', 'question'],
+      enum: ['decision', 'action', 'commitment', 'key_point', 'discussion', 'risk', 'blocker', 'question'],
       default: 'key_point',
     },
     isManual: { type: Boolean, default: false },

@@ -11,6 +11,8 @@ import {
   Clock,
   Loader2,
   ExternalLink,
+  Plus,
+  X,
 } from 'lucide-react';
 import { api } from '../services/api.js';
 import { formatMeetingDate } from '../utils/formatters.js';
@@ -29,6 +31,7 @@ const STATUS_STYLES = {
 
 export function ActionItemsPage() {
   const [items, setItems] = useState([]);
+  const [meetings, setMeetings] = useState([]);
   const [webhooks, setWebhooks] = useState([]);
   const [selectedHookId, setSelectedHookId] = useState('');
   const [loading, setLoading] = useState(true);
@@ -41,14 +44,31 @@ export function ActionItemsPage() {
   const [dispatchingKey, setDispatchingKey] = useState(null);
   const [editingKey, setEditingKey] = useState(null);
   const [editDraft, setEditDraft] = useState(null);
+  const [showCreateForm, setShowCreateForm] = useState(false);
+  const [creatingTask, setCreatingTask] = useState(false);
+  const [newTaskDraft, setNewTaskDraft] = useState({
+    meetingId: '',
+    task: '',
+    description: '',
+    assignee: '',
+    deadline: '',
+    priority: 'medium',
+    sourceTimestamp: '',
+  });
 
   const loadData = async () => {
     try {
-      const [tasksRes, hooksRes] = await Promise.all([
+      const [tasksRes, hooksRes, meetingsRes] = await Promise.all([
         api.get('/meetings/action-items'),
         api.get('/webhooks').catch(() => ({ data: { webhooks: [] } })),
+        api.get('/meetings?limit=100').catch(() => ({ data: { meetings: [] } })),
       ]);
       setItems(tasksRes.data?.actionItems || []);
+      const loadedMeetings = meetingsRes.data?.meetings || [];
+      setMeetings(loadedMeetings);
+      if (loadedMeetings.length > 0 && !newTaskDraft.meetingId) {
+        setNewTaskDraft((prev) => ({ ...prev, meetingId: loadedMeetings[0]._id }));
+      }
       const enabledHooks = (hooksRes.data?.webhooks || []).filter((w) => w.enabled);
       setWebhooks(enabledHooks);
       if (enabledHooks.length > 0 && !selectedHookId) {
@@ -65,6 +85,50 @@ export function ActionItemsPage() {
   useEffect(() => {
     loadData();
   }, []);
+
+  const handleCreateActionItem = async (e) => {
+    e.preventDefault();
+    if (!newTaskDraft.meetingId || !newTaskDraft.task.trim()) return;
+    setCreatingTask(true);
+    setError('');
+    try {
+      const { data } = await api.post(`/meetings/${newTaskDraft.meetingId}/action-items`, {
+        task: newTaskDraft.task.trim(),
+        description: newTaskDraft.description.trim(),
+        assignee: newTaskDraft.assignee.trim() || 'Unassigned',
+        deadline: newTaskDraft.deadline.trim() || 'Unspecified',
+        priority: newTaskDraft.priority || 'medium',
+        sourceTimestamp: newTaskDraft.sourceTimestamp.trim() || null,
+      });
+      if (data?.actionItem) {
+        const targetMeeting = meetings.find((m) => m._id === newTaskDraft.meetingId);
+        setItems((prev) => [
+          {
+            ...data.actionItem,
+            _id: String(data.actionItem._id),
+            meetingId: newTaskDraft.meetingId,
+            meetingTitle: targetMeeting?.title || 'Meeting',
+            meetingDate: targetMeeting?.startedAt || new Date().toISOString(),
+          },
+          ...prev,
+        ]);
+      }
+      setNewTaskDraft((prev) => ({
+        ...prev,
+        task: '',
+        description: '',
+        assignee: '',
+        deadline: '',
+        priority: 'medium',
+        sourceTimestamp: '',
+      }));
+      setShowCreateForm(false);
+    } catch (err) {
+      setError(err.response?.data?.error || 'Failed to create action item.');
+    } finally {
+      setCreatingTask(false);
+    }
+  };
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -148,23 +212,152 @@ export function ActionItemsPage() {
           </p>
         </div>
 
-        {webhooks.length > 0 && (
-          <div className="flex items-center gap-2 text-xs">
-            <span className="text-slate-400">Target Webhook:</span>
-            <select
-              value={selectedHookId}
-              onChange={(e) => setSelectedHookId(e.target.value)}
-              className="px-3 py-2 rounded-lg bg-[#0e1422] border border-white/[0.1] text-slate-200"
+        <div className="flex flex-wrap items-center gap-3">
+          {webhooks.length > 0 && (
+            <div className="flex items-center gap-2 text-xs">
+              <span className="text-slate-400">Target Webhook:</span>
+              <select
+                value={selectedHookId}
+                onChange={(e) => setSelectedHookId(e.target.value)}
+                className="px-3 py-2 rounded-lg bg-[#0e1422] border border-white/[0.1] text-slate-200"
+              >
+                {webhooks.map((w) => (
+                  <option key={w.id} value={w.id}>
+                    {w.name} ({w.type})
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          {meetings.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowCreateForm((v) => !v)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium transition-colors cursor-pointer"
             >
-              {webhooks.map((w) => (
-                <option key={w.id} value={w.id}>
-                  {w.name} ({w.type})
+              {showCreateForm ? <X className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
+              {showCreateForm ? 'Close Form' : 'Create Action Item'}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Summary Metrics */}
+      {items.length > 0 && (
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          <div className="p-3 rounded-xl bg-[#0e1422] border border-white/[0.08]">
+            <p className="text-[11px] text-slate-400 uppercase tracking-wider">Total Tasks</p>
+            <p className="text-lg font-semibold text-white mt-0.5">{items.length}</p>
+          </div>
+          <div className="p-3 rounded-xl bg-[#0e1422] border border-white/[0.08]">
+            <p className="text-[11px] text-slate-400 uppercase tracking-wider">Pending</p>
+            <p className="text-lg font-semibold text-amber-300 mt-0.5">
+              {items.filter((i) => i.status === 'pending').length}
+            </p>
+          </div>
+          <div className="p-3 rounded-xl bg-[#0e1422] border border-white/[0.08]">
+            <p className="text-[11px] text-slate-400 uppercase tracking-wider">In Progress</p>
+            <p className="text-lg font-semibold text-sky-300 mt-0.5">
+              {items.filter((i) => i.status === 'in_progress').length}
+            </p>
+          </div>
+          <div className="p-3 rounded-xl bg-[#0e1422] border border-white/[0.08]">
+            <p className="text-[11px] text-slate-400 uppercase tracking-wider">Completed</p>
+            <p className="text-lg font-semibold text-emerald-300 mt-0.5">
+              {items.filter((i) => i.status === 'completed').length}
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Manual Task Creation Form */}
+      {showCreateForm && (
+        <form
+          onSubmit={handleCreateActionItem}
+          className="p-4 rounded-2xl bg-[#0e1422] border border-indigo-500/30 space-y-3"
+        >
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-semibold text-white">Create Manual Action Item</h2>
+            <span className="text-[11px] text-slate-400">Saved directly to selected meeting</span>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+            <select
+              value={newTaskDraft.meetingId}
+              onChange={(e) => setNewTaskDraft((d) => ({ ...d, meetingId: e.target.value }))}
+              required
+              className="px-3 py-2 rounded-lg bg-[#090d16] border border-white/[0.1] text-xs text-slate-200"
+            >
+              {meetings.map((m) => (
+                <option key={m._id} value={m._id}>
+                  {m.title}
                 </option>
               ))}
             </select>
+            <input
+              type="text"
+              required
+              value={newTaskDraft.task}
+              onChange={(e) => setNewTaskDraft((d) => ({ ...d, task: e.target.value }))}
+              placeholder="Action item title..."
+              className="lg:col-span-2 px-3 py-2 rounded-lg bg-[#090d16] border border-white/[0.1] text-xs text-white placeholder-slate-500"
+            />
+            <select
+              value={newTaskDraft.priority}
+              onChange={(e) => setNewTaskDraft((d) => ({ ...d, priority: e.target.value }))}
+              className="px-3 py-2 rounded-lg bg-[#090d16] border border-white/[0.1] text-xs text-slate-200"
+            >
+              <option value="high">High Priority</option>
+              <option value="medium">Medium Priority</option>
+              <option value="low">Low Priority</option>
+            </select>
+            <input
+              type="text"
+              value={newTaskDraft.assignee}
+              onChange={(e) => setNewTaskDraft((d) => ({ ...d, assignee: e.target.value }))}
+              placeholder="Assignee (e.g. Unassigned)"
+              className="px-3 py-2 rounded-lg bg-[#090d16] border border-white/[0.1] text-xs text-white placeholder-slate-500"
+            />
+            <input
+              type="text"
+              value={newTaskDraft.deadline}
+              onChange={(e) => setNewTaskDraft((d) => ({ ...d, deadline: e.target.value }))}
+              placeholder="Deadline (or Unspecified)"
+              className="px-3 py-2 rounded-lg bg-[#090d16] border border-white/[0.1] text-xs text-white placeholder-slate-500"
+            />
+            <input
+              type="text"
+              value={newTaskDraft.description}
+              onChange={(e) => setNewTaskDraft((d) => ({ ...d, description: e.target.value }))}
+              placeholder="Optional description or context"
+              className="px-3 py-2 rounded-lg bg-[#090d16] border border-white/[0.1] text-xs text-white placeholder-slate-500"
+            />
+            <input
+              type="text"
+              value={newTaskDraft.sourceTimestamp}
+              onChange={(e) => setNewTaskDraft((d) => ({ ...d, sourceTimestamp: e.target.value }))}
+              placeholder="Timestamp e.g. 00:02:15"
+              className="px-3 py-2 rounded-lg bg-[#090d16] border border-white/[0.1] text-xs text-white placeholder-slate-500"
+            />
           </div>
-        )}
-      </div>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setShowCreateForm(false)}
+              className="px-3 py-1.5 rounded-lg bg-white/[0.06] text-xs text-slate-300 cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={creatingTask || !newTaskDraft.task.trim()}
+              className="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-medium text-white disabled:opacity-50 cursor-pointer"
+            >
+              {creatingTask ? 'Saving...' : 'Save Action Item'}
+            </button>
+          </div>
+        </form>
+      )}
 
       {error && (
         <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/25 text-xs text-rose-200 flex items-center gap-2">

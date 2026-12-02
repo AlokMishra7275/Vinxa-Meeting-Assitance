@@ -16,6 +16,7 @@ import {
   normalizeExtractedNotes,
   parseJsonResponse,
   generateMeetingNotes,
+  translateTranscriptSegments,
   searchMeetingsWithAI,
 } from '../src/services/aiService.js';
 import {
@@ -516,4 +517,128 @@ test('JWT signing/verification and Express health & auth guard', async () => {
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+test('Phase 3: translateTranscriptSegments batches >120 segments cleanly, supports Hinglish & single-segment mode', async () => {
+  const segments = Array.from({ length: 135 }, (_, idx) => ({
+    segmentId: `seg-${idx + 1}`,
+    speaker: idx % 2 === 0 ? 'Speaker 1' : 'Speaker 2',
+    text: `Original line ${idx + 1}`,
+    timestampLabel: `00:${String(Math.floor(idx / 60)).padStart(2, '0')}:${String(idx % 60).padStart(2, '0')}`,
+    startSeconds: idx,
+  }));
+
+  const promptsSeen = [];
+  const fakeCallModel = async (prompt) => {
+    promptsSeen.push(prompt);
+    const jsonText = prompt.slice(prompt.indexOf('Segments:\n') + 'Segments:\n'.length);
+    const parsedBatch = JSON.parse(jsonText);
+    return {
+      text: JSON.stringify({
+        translations: parsedBatch.map((row) => ({
+          segmentId: row.segmentId,
+          translatedText: `[HINGLISH] ${row.text}`,
+        })),
+      }),
+      providerUsed: 'mock-gemini',
+    };
+  };
+
+  const fullResult = await translateTranscriptSegments(segments, 'hinglish', {
+    _callModel: fakeCallModel,
+  });
+
+  assert.equal(promptsSeen.length, 3); // 50 + 50 + 35 = 135 segments
+  assert.match(promptsSeen[0], /Hinglish/i);
+  assert.equal(fullResult.targetLanguage, 'hinglish');
+  assert.equal(fullResult.segments.length, 135);
+  assert.equal(fullResult.segments[134].translatedText, '[HINGLISH] Original line 135');
+  assert.equal(fullResult.segments[134].originalText, 'Original line 135');
+  assert.equal(fullResult.segments[134].timestampLabel, '00:02:14');
+
+  const singleResult = await translateTranscriptSegments(segments, 'hi', {
+    segmentId: 'seg-42',
+    _callModel: fakeCallModel,
+  });
+  assert.equal(singleResult.segments.length, 1);
+  assert.equal(singleResult.segments[0].segmentId, 'seg-42');
+});
+
+test('Phase 3: normalizeExtractedNotes supports expanded categories and grounds AI highlights to transcript segments', () => {
+  const segments = [
+    { segmentId: 's1', speaker: 'Speaker 1', text: 'We commit to shipping v2 by Wednesday.', timestampLabel: '00:00:10', startSeconds: 10 },
+    { segmentId: 's2', speaker: 'Speaker 2', text: 'Major blocker is waiting on DNS propagation.', timestampLabel: '00:01:05', startSeconds: 65 },
+  ];
+
+  const notes = normalizeExtractedNotes(
+    {
+      summary: 'Team commitment and blocker sync.',
+      highlights: [
+        { speaker: 'Speaker 1', text: 'Committed to shipping v2 by Wednesday', timestampLabel: '00:00:10', category: 'commitment' },
+        { speaker: 'Speaker 2', text: 'Waiting on DNS propagation is a blocker', timestampLabel: '00:99:99', category: 'blocker' },
+      ],
+    },
+    segments
+  );
+
+  assert.equal(notes.highlights.length, 2);
+  assert.equal(notes.highlights[0].category, 'commitment');
+  assert.equal(notes.highlights[0].segmentId, 's1');
+  assert.equal(notes.highlights[0].startSeconds, 10);
+  assert.equal(notes.highlights[0].isManual, false);
+
+  assert.equal(notes.highlights[1].category, 'blocker');
+  assert.equal(notes.highlights[1].segmentId, 's2');
+  assert.equal(notes.highlights[1].timestampLabel, '00:01:05'); // corrected from fabricated timestamp
+  assert.equal(notes.highlights[1].isManual, false);
+});
+
+test('Phase 3: searchMeetingsWithAI paginates all matches, handles recency & zero-evidence queries cleanly', async () => {
+  const sampleMeetings = Array.from({ length: 8 }, (_, idx) => ({
+    _id: `507f1f77bcf86cd79943910${idx}`,
+    title: `Sprint Planning #${idx + 1}`,
+    startedAt: new Date(Date.UTC(2026, 10, idx + 1, 10, 0, 0)),
+    durationSeconds: 300,
+    notes: {
+      summary: `Discussed Kubernetes rollout phase ${idx + 1}.`,
+      decisions: [`Approve rollout phase ${idx + 1}`],
+      highlights: [],
+      actionItems: [],
+      deadlines: [],
+    },
+    transcript: [
+      {
+        segmentId: `seg-${idx + 1}`,
+        speaker: 'Speaker 1',
+        text: `Kubernetes cluster rollout phase ${idx + 1} is green.`,
+        timestampLabel: '00:00:05',
+      },
+    ],
+  }));
+
+  const page1 = await searchMeetingsWithAI('Kubernetes rollout', sampleMeetings, {
+    page: 1,
+    pageSize: 5,
+    totalMeetingsScanned: 8,
+  });
+  assert.equal(page1.pagination.totalMeetingsScanned, 8);
+  assert.equal(page1.pagination.totalMatches, 8);
+  assert.equal(page1.pagination.hasMore, true);
+  assert.equal(page1.matches.length, 5);
+
+  const page2 = await searchMeetingsWithAI('Kubernetes rollout', sampleMeetings, {
+    page: 2,
+    pageSize: 5,
+    totalMeetingsScanned: 8,
+  });
+  assert.equal(page2.matches.length, 3);
+  assert.equal(page2.pagination.hasMore, false);
+
+  const recentRes = await searchMeetingsWithAI('Summarize our last three project meetings', sampleMeetings);
+  assert.equal(recentRes.matches.length, 3);
+  assert.equal(recentRes.matches[0].title, 'Sprint Planning #8');
+
+  const noEvidence = await searchMeetingsWithAI('Did we finalize Mars colonization?', sampleMeetings);
+  assert.equal(noEvidence.matches.length, 0);
+  assert.match(noEvidence.answer, /No supporting evidence/i);
 });

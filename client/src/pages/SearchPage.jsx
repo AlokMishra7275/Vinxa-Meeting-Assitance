@@ -10,21 +10,31 @@ export function SearchPage() {
   const [query, setQuery] = useState('');
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState(null);
+  const [page, setPage] = useState(1);
   const [error, setError] = useState('');
 
-  const handleSearch = async (e) => {
-    e.preventDefault();
+  const runSearch = async (targetPage = 1) => {
     if (!query.trim()) return;
     setLoading(true);
     setError('');
     try {
-      const { data } = await api.post('/meetings/search', { query: query.trim() });
+      const { data } = await api.post('/meetings/search', {
+        query: query.trim(),
+        page: targetPage,
+        pageSize: 6,
+      });
       setResult(data);
+      setPage(data?.pagination?.page || targetPage);
     } catch (err) {
       setError(err.response?.data?.error || t('search.searchFailed'));
     } finally {
       setLoading(false);
     }
+  };
+
+  const handleSearch = async (e) => {
+    e.preventDefault();
+    await runSearch(1);
   };
 
   return (
@@ -75,7 +85,16 @@ export function SearchPage() {
 
           {result.matches?.length > 0 && (
             <div className="space-y-3">
-              <h2 className="text-sm font-semibold text-slate-300">{t('search.referencedMeetings')}</h2>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold text-slate-300">{t('search.referencedMeetings')}</h2>
+                {result.pagination && (
+                  <span className="text-xs text-slate-400">
+                    Scanned {result.pagination.totalMeetingsScanned} meetings · Showing{' '}
+                    {result.matches.length} of {result.pagination.totalMatches} match
+                    {result.pagination.totalMatches === 1 ? '' : 'es'}
+                  </span>
+                )}
+              </div>
               {result.matches.map((m) => (
                 <div
                   key={m.meetingId}
@@ -112,6 +131,57 @@ export function SearchPage() {
                   )}
                 </div>
               ))}
+
+              {result.pagination && result.pagination.totalPages > 1 && (
+                <div className="flex items-center justify-between pt-2">
+                  <button
+                    type="button"
+                    disabled={loading || page <= 1}
+                    onClick={() => runSearch(page - 1)}
+                    className="px-3 py-1.5 rounded-lg bg-[#0e1422] border border-white/[0.1] text-xs text-slate-200 hover:text-white disabled:opacity-40 cursor-pointer"
+                  >
+                    Previous
+                  </button>
+                  <span className="text-xs text-slate-400">
+                    Page {result.pagination.page} of {result.pagination.totalPages}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={loading || !result.pagination.hasMore}
+                    onClick={() => runSearch(page + 1)}
+                    className="px-3 py-1.5 rounded-lg bg-[#0e1422] border border-white/[0.1] text-xs text-slate-200 hover:text-white disabled:opacity-40 cursor-pointer"
+                  >
+                    Next
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {result.citations?.length > 0 && (
+            <div className="space-y-2">
+              <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                Grounded Citations ({result.citations.length})
+              </h2>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                {result.citations.slice(0, 8).map((c, idx) => (
+                  <Link
+                    key={`${c.meetingId}-${idx}`}
+                    to={`/app/meetings/${c.meetingId}?ts=${encodeURIComponent(c.timestampLabel || '')}${
+                      c.segmentId ? `&segment=${encodeURIComponent(c.segmentId)}` : ''
+                    }`}
+                    className="p-3 rounded-xl bg-[#0e1422] hover:border-indigo-500/40 border border-white/[0.08] text-xs space-y-1 transition-colors"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                      <span className="font-medium text-white truncate">{c.title}</span>
+                      <span className="font-mono text-indigo-300 shrink-0">[{c.timestampLabel}]</span>
+                    </div>
+                    <p className="text-slate-300 line-clamp-2">
+                      <span className="text-indigo-300">{c.speaker}:</span> {c.excerpt}
+                    </p>
+                  </Link>
+                ))}
+              </div>
             </div>
           )}
         </div>

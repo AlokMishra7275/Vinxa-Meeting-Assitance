@@ -61,9 +61,11 @@ export function MeetingNotesPage() {
   // Highlights jump & bookmark state
   const [highlightedSegmentId, setHighlightedSegmentId] = useState(null);
   const segmentRefs = useRef(new Map());
+  const audioRef = useRef(null);
   const [newHighlightNote, setNewHighlightNote] = useState('');
   const [newHighlightCategory, setNewHighlightCategory] = useState('key_point');
   const [addingHighlight, setAddingHighlight] = useState(false);
+  const [deletingHighlightId, setDeletingHighlightId] = useState(null);
 
   // Action item create / filter / webhook state
   const [taskStatusFilter, setTaskStatusFilter] = useState('all');
@@ -83,7 +85,9 @@ export function MeetingNotesPage() {
   // Non-destructive transcript translation state
   const [translateTarget, setTranslateTarget] = useState('en');
   const [translating, setTranslating] = useState(false);
+  const [translatingSegmentId, setTranslatingSegmentId] = useState(null);
   const [activeTranslationLang, setActiveTranslationLang] = useState('original');
+  const [translationViewMode, setTranslationViewMode] = useState('side_by_side');
 
   const fetchMeeting = useCallback(async () => {
     try {
@@ -116,7 +120,7 @@ export function MeetingNotesPage() {
   }, [fetchMeeting]);
 
   const jumpToTranscript = useCallback(
-    (timestampLabel, segmentId) => {
+    (timestampLabel, segmentId, startSeconds = null) => {
       const segments = meeting?.transcript || [];
       let match = segmentId ? segments.find((s) => s.segmentId === segmentId) : null;
       if (!match && timestampLabel) {
@@ -124,6 +128,19 @@ export function MeetingNotesPage() {
           segments.find((s) => s.timestampLabel === timestampLabel) ||
           segments.find((s) => s.timestampLabel >= timestampLabel) ||
           segments[segments.length - 1];
+      }
+      if (audioRef.current) {
+        const seekTo =
+          startSeconds !== null && startSeconds !== undefined
+            ? Number(startSeconds)
+            : Number(match?.startSeconds);
+        if (Number.isFinite(seekTo) && seekTo >= 0) {
+          try {
+            audioRef.current.currentTime = seekTo;
+          } catch {
+            // Ignore seek failure if media metadata isn't loaded
+          }
+        }
       }
       if (!match?.segmentId) return;
       setHighlightedSegmentId(match.segmentId);
@@ -270,21 +287,65 @@ export function MeetingNotesPage() {
     }
   };
 
-  const handleTranslateTranscript = async () => {
-    setTranslating(true);
+  const handleBookmarkSegment = async (seg) => {
+    if (!seg?.text) return;
+    setAddingHighlight(true);
+    setError('');
+    try {
+      const { data } = await api.post(`/meetings/${id}/highlights`, {
+        speaker: seg.speaker || 'Speaker 1',
+        text: seg.text,
+        note: '',
+        segmentId: seg.segmentId || null,
+        startSeconds: seg.startSeconds || 0,
+        timestampLabel: seg.timestampLabel || '00:00:00',
+        category: 'key_point',
+      });
+      setMeeting(data.meeting);
+    } catch (err) {
+      setError(err.response?.data?.error || 'Failed to bookmark segment.');
+    } finally {
+      setAddingHighlight(false);
+    }
+  };
+
+  const handleDeleteHighlight = async (highlightId) => {
+    if (!highlightId) return;
+    setDeletingHighlightId(highlightId);
+    setError('');
+    try {
+      const { data } = await api.delete(`/meetings/${id}/highlights/${highlightId}`);
+      if (data?.meeting) setMeeting(data.meeting);
+    } catch (err) {
+      setError(err.response?.data?.error || 'Failed to delete highlight.');
+    } finally {
+      setDeletingHighlightId(null);
+    }
+  };
+
+  const handleTranslateTranscript = async (overrideSegmentId = null) => {
+    const targetSegId = typeof overrideSegmentId === 'string' ? overrideSegmentId : null;
+    if (targetSegId) {
+      setTranslatingSegmentId(targetSegId);
+    } else {
+      setTranslating(true);
+    }
     setError('');
     try {
       const { data } = await api.post(`/meetings/${id}/translate`, {
         targetLanguage: translateTarget,
+        ...(targetSegId ? { segmentId: targetSegId } : {}),
       });
       setMeeting(data.meeting);
       if (data.translation?.targetLanguage) {
         setActiveTranslationLang(data.translation.targetLanguage);
+        setTranslationViewMode((mode) => (mode === 'original' ? 'side_by_side' : mode));
       }
     } catch (err) {
       setError(err.response?.data?.error || 'Transcript translation failed.');
     } finally {
       setTranslating(false);
+      setTranslatingSegmentId(null);
     }
   };
 
@@ -367,6 +428,21 @@ export function MeetingNotesPage() {
       return true;
     });
   }, [notes.actionItems, taskStatusFilter, taskPriorityFilter]);
+
+  const manualHighlights = useMemo(
+    () => (notes.highlights || []).filter((h) => Boolean(h?.isManual)),
+    [notes.highlights]
+  );
+
+  const aiHighlights = useMemo(
+    () => (notes.highlights || []).filter((h) => !h?.isManual),
+    [notes.highlights]
+  );
+
+  const hasExistingTranslationForSelectedTarget = useMemo(
+    () => (meeting?.translations || []).some((tr) => tr.targetLanguage === translateTarget),
+    [meeting?.translations, translateTarget]
+  );
 
   if (loading) {
     return (
@@ -1154,8 +1230,8 @@ export function MeetingNotesPage() {
             </section>
           </div>
 
-          {/* Highlights & Bookmarks (Click to jump to transcript) */}
-          <section className="p-5 rounded-2xl bg-[#0e1422] border border-white/[0.08] space-y-3">
+          {/* Highlights & Bookmarks (Separated Manual Bookmarks & AI Highlights, Click to jump) */}
+          <section className="p-5 rounded-2xl bg-[#0e1422] border border-white/[0.08] space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-sm font-semibold text-white uppercase tracking-wider flex items-center gap-2">
                 <Bookmark className="w-4 h-4 text-amber-400" />
@@ -1173,6 +1249,10 @@ export function MeetingNotesPage() {
                 <option value="key_point">Key Point</option>
                 <option value="decision">Decision</option>
                 <option value="action">Action</option>
+                <option value="commitment">Commitment</option>
+                <option value="discussion">Discussion</option>
+                <option value="risk">Risk</option>
+                <option value="blocker">Blocker</option>
                 <option value="question">Question</option>
               </select>
               <input
@@ -1192,34 +1272,79 @@ export function MeetingNotesPage() {
             </form>
 
             {notes.highlights?.length ? (
-              <div className="space-y-2">
-                {notes.highlights.map((h, idx) => (
-                  <button
-                    key={h._id || idx}
-                    type="button"
-                    onClick={() => jumpToTranscript(h.timestampLabel, h.segmentId)}
-                    className="w-full text-left p-3 rounded-xl bg-[#090d16] hover:border-indigo-500/40 border border-white/[0.06] transition-colors space-y-1 cursor-pointer"
-                  >
-                    <div className="flex items-center justify-between gap-2 text-xs">
-                      <div className="flex items-center gap-2">
-                        <span className="font-medium text-indigo-300">{h.speaker}</span>
-                        <span className="px-1.5 py-0.5 rounded bg-white/[0.05] text-[10px] capitalize text-slate-300">
-                          {(h.category || 'key_point').replace('_', ' ')}
-                        </span>
-                        {h.isManual && (
-                          <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 text-[10px]">
-                            Bookmarked
-                          </span>
-                        )}
+              <div className="space-y-4">
+                {[
+                  {
+                    key: 'manual',
+                    title: `Your Bookmarked Moments (${manualHighlights.length})`,
+                    list: manualHighlights,
+                  },
+                  {
+                    key: 'ai',
+                    title: `AI-Detected Highlights (${aiHighlights.length})`,
+                    list: aiHighlights,
+                  },
+                ]
+                  .filter((group) => group.list.length > 0)
+                  .map((group) => (
+                    <div key={group.key} className="space-y-2">
+                      <h3 className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                        {group.title}
+                      </h3>
+                      <div className="space-y-2">
+                        {group.list.map((h, idx) => (
+                          <div
+                            key={h._id || `${group.key}-${idx}`}
+                            className="p-3 rounded-xl bg-[#090d16] hover:border-indigo-500/40 border border-white/[0.06] transition-colors space-y-1 flex items-start justify-between gap-2"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => jumpToTranscript(h.timestampLabel, h.segmentId, h.startSeconds)}
+                              className="flex-1 text-left space-y-1 cursor-pointer"
+                            >
+                              <div className="flex items-center justify-between gap-2 text-xs">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                  <span className="font-medium text-indigo-300">{h.speaker}</span>
+                                  <span className="px-1.5 py-0.5 rounded bg-white/[0.05] text-[10px] capitalize text-slate-300">
+                                    {(h.category || 'key_point').replace('_', ' ')}
+                                  </span>
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded text-[10px] ${
+                                      h.isManual
+                                        ? 'bg-amber-500/15 text-amber-300'
+                                        : 'bg-indigo-500/15 text-indigo-300'
+                                    }`}
+                                  >
+                                    {h.isManual ? 'Bookmarked' : 'AI Highlight'}
+                                  </span>
+                                </div>
+                                <span className="font-mono text-indigo-300 shrink-0">[{h.timestampLabel}] →</span>
+                              </div>
+                              <p className="text-xs sm:text-sm text-slate-200">{h.text}</p>
+                              {h.note && h.note !== h.text && (
+                                <p className="text-xs text-amber-300/90">Note: {h.note}</p>
+                              )}
+                            </button>
+                            {h._id && (
+                              <button
+                                type="button"
+                                aria-label="Delete highlight"
+                                disabled={deletingHighlightId === h._id}
+                                onClick={() => handleDeleteHighlight(h._id)}
+                                className="p-1.5 rounded-lg text-slate-500 hover:text-rose-300 hover:bg-rose-500/10 cursor-pointer disabled:opacity-50 shrink-0"
+                              >
+                                {deletingHighlightId === h._id ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : (
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            )}
+                          </div>
+                        ))}
                       </div>
-                      <span className="font-mono text-indigo-300">[{h.timestampLabel}] →</span>
                     </div>
-                    <p className="text-xs sm:text-sm text-slate-200">{h.text}</p>
-                    {h.note && h.note !== h.text && (
-                      <p className="text-xs text-amber-300/90">Note: {h.note}</p>
-                    )}
-                  </button>
-                ))}
+                  ))}
               </div>
             ) : (
               <p className="text-sm text-slate-500">No highlights recorded yet.</p>
@@ -1234,65 +1359,105 @@ export function MeetingNotesPage() {
               {t('notes.sectionTranscript', { count: meeting.transcript?.length || 0 })}
             </h2>
 
+            {meeting.audioUrl && (
+              <audio ref={audioRef} controls src={meeting.audioUrl} className="w-full h-9" />
+            )}
+
             {meeting.transcript?.length > 0 && (
               <div className="flex flex-wrap items-center gap-2">
                 <select
                   aria-label="Translate transcript language"
                   value={translateTarget}
                   onChange={(e) => setTranslateTarget(e.target.value)}
-                  className="flex-1 min-w-[120px] px-2.5 py-1.5 rounded-lg bg-[#090d16] border border-white/[0.1] text-xs text-slate-200"
+                  className="flex-1 min-w-[140px] px-2.5 py-1.5 rounded-lg bg-[#090d16] border border-white/[0.1] text-xs text-slate-200"
                 >
-                  {TRANSCRIPT_LANGUAGES.filter((l) => l.code !== 'auto' && l.code !== 'hinglish').map(
-                    (lang) => (
-                      <option key={lang.code} value={lang.code}>
-                        {lang.label}
-                      </option>
-                    )
-                  )}
+                  {TRANSCRIPT_LANGUAGES.filter((l) => l.code !== 'auto').map((lang) => (
+                    <option key={lang.code} value={lang.code}>
+                      {lang.label}
+                    </option>
+                  ))}
                 </select>
                 <button
                   type="button"
                   disabled={translating}
-                  onClick={handleTranslateTranscript}
+                  onClick={() => handleTranslateTranscript(null)}
                   className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-200 border border-indigo-500/30 text-xs font-medium cursor-pointer disabled:opacity-50"
                 >
                   {translating ? (
                     <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : hasExistingTranslationForSelectedTarget ? (
+                    <RefreshCw className="w-3 h-3" />
                   ) : (
                     <Languages className="w-3 h-3" />
                   )}
-                  {translating ? 'Translating...' : 'Translate (Keep Original)'}
+                  {translating
+                    ? 'Translating...'
+                    : hasExistingTranslationForSelectedTarget
+                      ? 'Regenerate Translation'
+                      : 'Translate (Keep Original)'}
                 </button>
               </div>
             )}
 
             {(meeting.translations || []).length > 0 && (
-              <div className="flex flex-wrap items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setActiveTranslationLang('original')}
-                  className={`px-2 py-0.5 rounded text-[11px] font-medium cursor-pointer ${
-                    activeTranslationLang === 'original'
-                      ? 'bg-indigo-600 text-white'
-                      : 'bg-white/[0.05] text-slate-400 hover:text-white'
-                  }`}
-                >
-                  Original Only
-                </button>
-                {meeting.translations.map((tr) => (
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center gap-1.5">
                   <button
-                    key={tr.targetLanguage}
                     type="button"
-                    onClick={() => setActiveTranslationLang(tr.targetLanguage)}
+                    onClick={() => {
+                      setActiveTranslationLang('original');
+                      setTranslationViewMode('original');
+                    }}
                     className={`px-2 py-0.5 rounded text-[11px] font-medium cursor-pointer ${
-                      activeTranslationLang === tr.targetLanguage
+                      activeTranslationLang === 'original' || translationViewMode === 'original'
                         ? 'bg-indigo-600 text-white'
                         : 'bg-white/[0.05] text-slate-400 hover:text-white'
                     }`}
                   >
-                    + {tr.targetLabel || tr.targetLanguage.toUpperCase()}
+                    Original Only
                   </button>
-                ))}
+                  {meeting.translations.map((tr) => (
+                    <button
+                      key={tr.targetLanguage}
+                      type="button"
+                      onClick={() => {
+                        setActiveTranslationLang(tr.targetLanguage);
+                        setTranslationViewMode((cur) => (cur === 'original' ? 'side_by_side' : cur));
+                      }}
+                      className={`px-2 py-0.5 rounded text-[11px] font-medium cursor-pointer ${
+                        activeTranslationLang === tr.targetLanguage && translationViewMode !== 'original'
+                          ? 'bg-indigo-600 text-white'
+                          : 'bg-white/[0.05] text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {tr.targetLabel || tr.targetLanguage.toUpperCase()}
+                    </button>
+                  ))}
+                </div>
+
+                {activeTranslation && (
+                  <div className="flex items-center gap-1.5 text-[11px]">
+                    <span className="text-slate-500">View:</span>
+                    {[
+                      { id: 'side_by_side', label: 'Side-by-Side' },
+                      { id: 'translated_only', label: 'Translated Only' },
+                      { id: 'original', label: 'Original' },
+                    ].map((mode) => (
+                      <button
+                        key={mode.id}
+                        type="button"
+                        onClick={() => setTranslationViewMode(mode.id)}
+                        className={`px-2 py-0.5 rounded border cursor-pointer ${
+                          translationViewMode === mode.id
+                            ? 'bg-indigo-500/20 text-indigo-200 border-indigo-500/40'
+                            : 'bg-white/[0.03] text-slate-400 border-white/[0.06] hover:text-white'
+                        }`}
+                      >
+                        {mode.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -1305,6 +1470,11 @@ export function MeetingNotesPage() {
                 const translatedRow = activeTranslation?.segments?.find(
                   (ts) => ts.segmentId === seg.segmentId
                 );
+                const showOriginal =
+                  translationViewMode !== 'translated_only' || !translatedRow?.translatedText;
+                const showTranslated =
+                  translationViewMode !== 'original' && Boolean(translatedRow?.translatedText);
+
                 return (
                   <div
                     key={seg.segmentId}
@@ -1326,13 +1496,38 @@ export function MeetingNotesPage() {
                           </span>
                         )}
                       </div>
-                      <span className="text-[11px] font-mono text-slate-500">
-                        [{seg.timestampLabel}]
-                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          title="Translate this segment"
+                          disabled={translatingSegmentId === seg.segmentId}
+                          onClick={() => handleTranslateTranscript(seg.segmentId)}
+                          className="p-1 rounded text-slate-500 hover:text-indigo-300 hover:bg-indigo-500/10 cursor-pointer disabled:opacity-40"
+                        >
+                          {translatingSegmentId === seg.segmentId ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <Languages className="w-3 h-3" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          title="Bookmark this segment"
+                          onClick={() => handleBookmarkSegment(seg)}
+                          className="p-1 rounded text-slate-500 hover:text-amber-300 hover:bg-amber-500/10 cursor-pointer"
+                        >
+                          <Bookmark className="w-3 h-3" />
+                        </button>
+                        <span className="text-[11px] font-mono text-slate-500">
+                          [{seg.timestampLabel}]
+                        </span>
+                      </div>
                     </div>
-                    <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">{seg.text}</p>
-                    {translatedRow?.translatedText && (
-                      <p className="text-xs text-indigo-200/90 bg-indigo-500/[0.08] border-l-2 border-indigo-400 pl-2.5 py-1 mt-1.5 rounded-r">
+                    {showOriginal && (
+                      <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">{seg.text}</p>
+                    )}
+                    {showTranslated && (
+                      <p className="text-xs sm:text-sm text-indigo-200/95 bg-indigo-500/[0.08] border-l-2 border-indigo-400 pl-2.5 py-1 mt-1 rounded-r">
                         {translatedRow.translatedText}
                       </p>
                     )}
