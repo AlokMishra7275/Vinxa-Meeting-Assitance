@@ -83,9 +83,14 @@ export function createApp() {
   });
 
   app.use((err, _req, res, _next) => {
+    const status = err.status || 500;
     console.error('[Server] Request error:', err.message);
     if (res.headersSent) return;
-    res.status(err.status || 500).json({ error: err.message || 'Internal server error.' });
+    const clientMessage =
+      status >= 500 && env.nodeEnv === 'production'
+        ? 'Internal server error.'
+        : err.message || 'Internal server error.';
+    res.status(status).json({ error: clientMessage });
   });
 
   return app;

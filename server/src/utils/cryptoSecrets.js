@@ -2,8 +2,11 @@ import crypto from 'node:crypto';
 import { env } from '../config/env.js';
 
 function deriveKey() {
-  const material = env.webhookEncryptionKey || env.jwtSecret || 'vinxa-dev-webhook-key';
-  return crypto.createHash('sha256').update(material).digest();
+  const material = env.webhookEncryptionKey || env.jwtSecret;
+  if (!material && env.nodeEnv === 'production') {
+    throw new Error('WEBHOOK_ENCRYPTION_KEY or JWT_SECRET must be configured in production.');
+  }
+  return crypto.createHash('sha256').update(material || 'vinxa-dev-webhook-key').digest();
 }
 
 export function encryptSecret(plainText) {

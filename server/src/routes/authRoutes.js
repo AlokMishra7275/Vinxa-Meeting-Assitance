@@ -9,6 +9,14 @@ import {
 
 const router = Router();
 
+function rejectOversizedPassword(req, res, next) {
+  const password = req.body?.password;
+  if (password !== undefined && password !== null && String(password).length > 128) {
+    return res.status(400).json({ error: 'Password must not exceed 128 characters.' });
+  }
+  return next();
+}
+
 function sanitizeUser(user) {
   return {
     id: String(user._id),
@@ -19,7 +27,7 @@ function sanitizeUser(user) {
   };
 }
 
-router.post('/register', requireDatabase, async (req, res) => {
+router.post('/register', rejectOversizedPassword, requireDatabase, async (req, res) => {
   try {
     const { name, email, password } = req.body || {};
     if (!name || !email || !password) {
@@ -27,6 +35,9 @@ router.post('/register', requireDatabase, async (req, res) => {
     }
     if (String(password).length < 8) {
       return res.status(400).json({ error: 'Password must be at least 8 characters.' });
+    }
+    if (String(password).length > 128) {
+      return res.status(400).json({ error: 'Password must not exceed 128 characters.' });
     }
 
     const normalizedEmail = String(email).trim().toLowerCase();
@@ -56,11 +67,14 @@ router.post('/register', requireDatabase, async (req, res) => {
   }
 });
 
-router.post('/login', requireDatabase, async (req, res) => {
+router.post('/login', rejectOversizedPassword, requireDatabase, async (req, res) => {
   try {
     const { email, password } = req.body || {};
     if (!email || !password) {
       return res.status(400).json({ error: 'Email and password are required.' });
+    }
+    if (String(password).length > 128) {
+      return res.status(400).json({ error: 'Invalid email or password.' });
     }
 
     const normalizedEmail = String(email).trim().toLowerCase();

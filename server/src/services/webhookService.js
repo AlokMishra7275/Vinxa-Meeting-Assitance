@@ -1,7 +1,71 @@
 import crypto from 'node:crypto';
+import net from 'node:net';
+import { env } from '../config/env.js';
 import { decryptSecret } from '../utils/cryptoSecrets.js';
 
 const WEBHOOK_TIMEOUT_MS = 10000;
+
+function isPrivateOrRestrictedHost(rawHostname, { allowPrivateHosts = false } = {}) {
+  const host = String(rawHostname || '')
+    .trim()
+    .replace(/^\[|\]$/g, '')
+    .toLowerCase();
+
+  if (!host) return true;
+
+  // Always block cloud instance metadata services in every environment
+  if (
+    host === '169.254.169.254' ||
+    host === 'metadata.google.internal' ||
+    host === 'metadata' ||
+    host.endsWith('.internal')
+  ) {
+    return true;
+  }
+
+  if (allowPrivateHosts) return false;
+
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host === '0.0.0.0' ||
+    host === '::1' ||
+    host === '::'
+  ) {
+    return true;
+  }
+
+  const ipType = net.isIP(host);
+  if (ipType === 4) {
+    const parts = host.split('.').map(Number);
+    const [a, b] = parts;
+    if (a === 127 || a === 10 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    return false;
+  }
+
+  if (ipType === 6) {
+    const normalized = host.split('%')[0];
+    if (
+      normalized === '::1' ||
+      normalized === '::' ||
+      normalized.startsWith('fe80:') ||
+      normalized.startsWith('fc') ||
+      normalized.startsWith('fd')
+    ) {
+      return true;
+    }
+    if (normalized.startsWith('::ffff:')) {
+      return isPrivateOrRestrictedHost(normalized.slice(7), { allowPrivateHosts });
+    }
+  }
+
+  return false;
+}
 
 export function maskSecretUrl(rawUrl) {
   try {
@@ -12,7 +76,7 @@ export function maskSecretUrl(rawUrl) {
   }
 }
 
-export function validateWebhookUrl(rawUrl) {
+export function validateWebhookUrl(rawUrl, { allowPrivateHosts = false } = {}) {
   let parsed;
   try {
     parsed = new URL(String(rawUrl || '').trim());
@@ -21,6 +85,9 @@ export function validateWebhookUrl(rawUrl) {
   }
   if (!['http:', 'https:'].includes(parsed.protocol)) {
     throw new Error('Webhook URL must use http or https.');
+  }
+  if (isPrivateOrRestrictedHost(parsed.hostname, { allowPrivateHosts })) {
+    throw new Error('Webhook URL cannot target local, private, or cloud metadata addresses.');
   }
   return parsed.toString();
 }
@@ -112,7 +179,9 @@ function buildAzureDevOpsPatchPayload(actionItem, meeting) {
 }
 
 export function buildWebhookRequest({ integration, actionItem, meeting, idempotencyKey }) {
-  const url = validateWebhookUrl(integration.url);
+  const url = validateWebhookUrl(integration.url, {
+    allowPrivateHosts: env.nodeEnv !== 'production',
+  });
   const headers = buildIntegrationHeaders(integration);
   headers['X-Vinxa-Idempotency-Key'] = idempotencyKey;
 
@@ -181,6 +250,7 @@ export async function dispatchActionItemWebhook({ integration, actionItem, meeti
       method: reqSpec.method,
       headers: reqSpec.headers,
       body: reqSpec.body,
+      redirect: 'error',
       signal: controller.signal,
     });
     const rawText = await res.text();
@@ -234,7 +304,9 @@ export async function dispatchActionItemWebhook({ integration, actionItem, meeti
 }
 
 export async function testWebhookConnection(integration) {
-  const url = validateWebhookUrl(integration.url);
+  const url = validateWebhookUrl(integration.url, {
+    allowPrivateHosts: env.nodeEnv !== 'production',
+  });
   const headers = buildIntegrationHeaders(integration);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), WEBHOOK_TIMEOUT_MS);
@@ -243,6 +315,7 @@ export async function testWebhookConnection(integration) {
     const res = await fetch(url, {
       method: integration.type === 'generic' ? 'POST' : 'GET',
       headers,
+      redirect: 'error',
       body:
         integration.type === 'generic'
           ? JSON.stringify({ event: 'vinxa.webhook.test', timestamp: new Date().toISOString() })

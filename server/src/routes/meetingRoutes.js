@@ -359,7 +359,8 @@ router.patch('/:id', async (req, res) => {
               status: ['pending', 'in_progress', 'completed'].includes(a.status) ? a.status : 'pending',
               sourceTimestamp:
                 a.sourceTimestamp !== undefined ? a.sourceTimestamp : existing?.sourceTimestamp || null,
-              webhookDeliveries: existing?.webhookDeliveries || a.webhookDeliveries || [],
+              // Never allow clients to forge webhook delivery audit records via PATCH
+              webhookDeliveries: existing?.webhookDeliveries || [],
             };
           });
       }

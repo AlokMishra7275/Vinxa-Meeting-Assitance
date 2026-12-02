@@ -1,3 +1,4 @@
+import mongoose from 'mongoose';
 import { Meeting } from '../models/Meeting.js';
 import { isDatabaseConnected } from '../config/db.js';
 import { getProviderReadiness } from '../config/env.js';
@@ -184,6 +185,10 @@ export function registerRecordingSocket(io) {
         } = payload;
 
         if (meetingId) {
+          if (!mongoose.isValidObjectId(meetingId)) {
+            ack?.({ ok: false, error: 'Invalid meeting ID.' });
+            return;
+          }
           const existingSocketId = activeMeetings.get(String(meetingId));
           if (existingSocketId && existingSocketId !== socket.id) {
             const otherSocket = io.sockets.sockets.get(existingSocketId);
@@ -239,6 +244,14 @@ export function registerRecordingSocket(io) {
           });
         }
 
+        if (!socket.connected) {
+          await Meeting.updateOne(
+            { _id: meeting._id, ownerId: socket.user.id, status: 'recording' },
+            { $set: { status: 'paused' } }
+          ).catch(() => {});
+          return;
+        }
+
         const existingSegments = meeting.transcript || [];
         const sessionState = {
           meetingId: String(meeting._id),
@@ -266,6 +279,15 @@ export function registerRecordingSocket(io) {
           timeOffsetSeconds: Number(timeOffsetSeconds) || 0,
           mimeType,
         });
+
+        if (!socket.connected) {
+          cleanupSession(socket.id);
+          await Meeting.updateOne(
+            { _id: sessionState.meetingId, ownerId: sessionState.userId, status: 'recording' },
+            { $set: { status: 'paused' } }
+          ).catch(() => {});
+          return;
+        }
 
         const readiness = getProviderReadiness();
         const response = {
@@ -296,46 +318,51 @@ export function registerRecordingSocket(io) {
     socket.on(
       'restart-stt-stream',
       async ({ timeOffsetSeconds = 0, mimeType = '', transcriptLanguage } = {}, ack) => {
-        const session = activeSessions.get(socket.id);
-        if (!session || session.isStopping) {
-          ack?.({ ok: false, error: 'No active session.' });
-          return;
-        }
-        if (transcriptLanguage) {
-          const cleanTxLang = normalizeTranscriptLanguage(transcriptLanguage);
-          const cleanMode = resolveRecordingLanguageMode(cleanTxLang);
-          session.transcriptLanguage = cleanTxLang;
-          session.recordingLanguageMode = cleanMode;
-          if (session.stt) {
-            await session.stt.finishAndClose(2500);
-            session.stt = null;
+        try {
+          const session = activeSessions.get(socket.id);
+          if (!session || session.isStopping) {
+            ack?.({ ok: false, error: 'No active session.' });
+            return;
           }
-          if (isDatabaseConnected()) {
-            await Meeting.updateOne(
-              { _id: session.meetingId, ownerId: session.userId },
-              {
-                $set: {
-                  transcriptLanguage: cleanTxLang,
-                  recordingLanguageMode: cleanMode,
-                },
-              }
+          if (transcriptLanguage) {
+            const cleanTxLang = normalizeTranscriptLanguage(transcriptLanguage);
+            const cleanMode = resolveRecordingLanguageMode(cleanTxLang);
+            session.transcriptLanguage = cleanTxLang;
+            session.recordingLanguageMode = cleanMode;
+            if (session.stt) {
+              await session.stt.finishAndClose(2500);
+              session.stt = null;
+            }
+            if (isDatabaseConnected()) {
+              await Meeting.updateOne(
+                { _id: session.meetingId, ownerId: session.userId },
+                {
+                  $set: {
+                    transcriptLanguage: cleanTxLang,
+                    recordingLanguageMode: cleanMode,
+                  },
+                }
+              );
+            }
+            console.log(
+              `[Recording] Switched transcription language mid-meeting (meeting: ${session.meetingId}, txLang: ${cleanTxLang}, mode: ${cleanMode})`
             );
           }
-          console.log(
-            `[Recording] Switched transcription language mid-meeting (meeting: ${session.meetingId}, txLang: ${cleanTxLang}, mode: ${cleanMode})`
-          );
+          const sttInit = await createSttForSession(socket, session, {
+            timeOffsetSeconds: Number.isFinite(Number(timeOffsetSeconds)) ? Number(timeOffsetSeconds) : 0,
+            mimeType: mimeType || session.mimeType || '',
+          });
+          ack?.({
+            ok: true,
+            sttReady: Boolean(sttInit?.ready),
+            sttError: sttInit?.message || null,
+            transcriptLanguage: session.transcriptLanguage,
+            recordingLanguageMode: session.recordingLanguageMode,
+          });
+        } catch (err) {
+          console.error('[Socket] restart-stt-stream error:', err.message);
+          ack?.({ ok: false, error: 'Failed to restart transcription stream.' });
         }
-        const sttInit = await createSttForSession(socket, session, {
-          timeOffsetSeconds: Number(timeOffsetSeconds) || 0,
-          mimeType: mimeType || session.mimeType || '',
-        });
-        ack?.({
-          ok: true,
-          sttReady: Boolean(sttInit?.ready),
-          sttError: sttInit?.message || null,
-          transcriptLanguage: session.transcriptLanguage,
-          recordingLanguageMode: session.recordingLanguageMode,
-        });
       }
     );
 
@@ -394,8 +421,12 @@ export function registerRecordingSocket(io) {
       try {
         const session = activeSessions.get(socket.id);
         const targetMeetingId = session?.meetingId || payload.meetingId;
-        if (!targetMeetingId || !isDatabaseConnected()) {
-          ack?.({ ok: false, error: 'No active meeting available for highlight.' });
+        if (!targetMeetingId || !mongoose.isValidObjectId(targetMeetingId)) {
+          ack?.({ ok: false, error: 'Invalid meeting ID for highlight.' });
+          return;
+        }
+        if (!isDatabaseConnected()) {
+          ack?.({ ok: false, error: 'Database unavailable for highlight.' });
           return;
         }
 
@@ -432,78 +463,102 @@ export function registerRecordingSocket(io) {
       }
     });
 
-    socket.on('update-title', async ({ title }) => {
-      const session = activeSessions.get(socket.id);
-      if (!session || !isDatabaseConnected() || !title) return;
-      await Meeting.updateOne(
-        { _id: session.meetingId, ownerId: session.userId },
-        { $set: { title: String(title).trim().slice(0, 200) || 'Untitled Meeting' } }
-      );
-    });
-
-    socket.on('update-output-language', async ({ outputLanguage }) => {
-      const session = activeSessions.get(socket.id);
-      if (!session || !outputLanguage) return;
-      const cleanOut = normalizeOutputLanguage(outputLanguage);
-      session.outputLanguage = cleanOut;
-      if (isDatabaseConnected()) {
+    socket.on('update-title', async ({ title } = {}) => {
+      try {
+        const session = activeSessions.get(socket.id);
+        if (!session || !isDatabaseConnected() || !title) return;
         await Meeting.updateOne(
           { _id: session.meetingId, ownerId: session.userId },
-          { $set: { outputLanguage: cleanOut } }
+          { $set: { title: String(title).trim().slice(0, 200) || 'Untitled Meeting' } }
         );
+      } catch (err) {
+        console.error('[Socket] update-title error:', err.message);
+      }
+    });
+
+    socket.on('update-output-language', async ({ outputLanguage } = {}) => {
+      try {
+        const session = activeSessions.get(socket.id);
+        if (!session || !outputLanguage) return;
+        const cleanOut = normalizeOutputLanguage(outputLanguage);
+        session.outputLanguage = cleanOut;
+        if (isDatabaseConnected()) {
+          await Meeting.updateOne(
+            { _id: session.meetingId, ownerId: session.userId },
+            { $set: { outputLanguage: cleanOut } }
+          );
+        }
+      } catch (err) {
+        console.error('[Socket] update-output-language error:', err.message);
       }
     });
 
     socket.on('pause-session', async ({ durationSeconds = 0 } = {}) => {
-      const session = activeSessions.get(socket.id);
-      if (!session) return;
-      session.stt?.close();
-      session.stt = null;
-      if (isDatabaseConnected()) {
-        await Meeting.updateOne(
-          { _id: session.meetingId, ownerId: session.userId },
-          { $set: { status: 'paused', durationSeconds: Math.max(0, Math.round(durationSeconds)) } }
-        );
+      try {
+        const session = activeSessions.get(socket.id);
+        if (!session) return;
+        session.stt?.close();
+        session.stt = null;
+        const safeDuration = Number.isFinite(Number(durationSeconds))
+          ? Math.max(0, Math.round(Number(durationSeconds)))
+          : 0;
+        if (isDatabaseConnected()) {
+          await Meeting.updateOne(
+            { _id: session.meetingId, ownerId: session.userId },
+            { $set: { status: 'paused', durationSeconds: safeDuration } }
+          );
+        }
+      } catch (err) {
+        console.error('[Socket] pause-session error:', err.message);
       }
     });
 
     socket.on(
       'resume-session',
       async ({ timeOffsetSeconds = 0, mimeType = '', transcriptLanguage } = {}, ack) => {
-        const session = activeSessions.get(socket.id);
-        if (!session || session.isStopping) {
-          ack?.({ ok: false, error: 'No active session to resume.' });
-          return;
+        try {
+          const session = activeSessions.get(socket.id);
+          if (!session || session.isStopping) {
+            ack?.({ ok: false, error: 'No active session to resume.' });
+            return;
+          }
+          const updateSet = { status: 'recording' };
+          if (transcriptLanguage) {
+            const cleanTxLang = normalizeTranscriptLanguage(transcriptLanguage);
+            const cleanMode = resolveRecordingLanguageMode(cleanTxLang);
+            session.transcriptLanguage = cleanTxLang;
+            session.recordingLanguageMode = cleanMode;
+            updateSet.transcriptLanguage = cleanTxLang;
+            updateSet.recordingLanguageMode = cleanMode;
+          }
+          if (isDatabaseConnected()) {
+            await Meeting.updateOne(
+              { _id: session.meetingId, ownerId: session.userId },
+              { $set: updateSet }
+            );
+          }
+          const sttInit = await createSttForSession(socket, session, {
+            timeOffsetSeconds: Number.isFinite(Number(timeOffsetSeconds)) ? Number(timeOffsetSeconds) : 0,
+            mimeType: mimeType || session.mimeType || '',
+          });
+          ack?.({ ok: true, sttReady: Boolean(sttInit?.ready), sttError: sttInit?.message || null });
+        } catch (err) {
+          console.error('[Socket] resume-session error:', err.message);
+          ack?.({ ok: false, error: 'Failed to resume recording session.' });
         }
-        const updateSet = { status: 'recording' };
-        if (transcriptLanguage) {
-          const cleanTxLang = normalizeTranscriptLanguage(transcriptLanguage);
-          const cleanMode = resolveRecordingLanguageMode(cleanTxLang);
-          session.transcriptLanguage = cleanTxLang;
-          session.recordingLanguageMode = cleanMode;
-          updateSet.transcriptLanguage = cleanTxLang;
-          updateSet.recordingLanguageMode = cleanMode;
-        }
-        if (isDatabaseConnected()) {
-          await Meeting.updateOne(
-            { _id: session.meetingId, ownerId: session.userId },
-            { $set: updateSet }
-          );
-        }
-        const sttInit = await createSttForSession(socket, session, {
-          timeOffsetSeconds: Number(timeOffsetSeconds) || 0,
-          mimeType: mimeType || session.mimeType || '',
-        });
-        ack?.({ ok: true, sttReady: Boolean(sttInit?.ready), sttError: sttInit?.message || null });
       }
     );
 
     socket.on('stop-session', async (payload = {}, ack) => {
       const session = activeSessions.get(socket.id);
-      const targetMeetingId = payload.meetingId || session?.meetingId;
+      if (session && payload.meetingId && String(payload.meetingId) !== session.meetingId) {
+        ack?.({ ok: false, error: 'Meeting ID mismatch for active recording session.' });
+        return;
+      }
+      const targetMeetingId = session?.meetingId || payload.meetingId;
 
-      if (!targetMeetingId) {
-        ack?.({ ok: false, error: 'No active meeting session found.' });
+      if (!targetMeetingId || !mongoose.isValidObjectId(targetMeetingId)) {
+        ack?.({ ok: false, error: 'Invalid meeting ID.' });
         return;
       }
 
