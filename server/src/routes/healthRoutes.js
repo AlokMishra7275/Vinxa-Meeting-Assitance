@@ -20,10 +20,17 @@ router.get('/', (_req, res) => {
     databaseConnected: dbConnected,
     providers: readiness,
     missingKeys,
+    deployment: {
+      isRenderBackend: env.isRenderBackend,
+      renderRegion: env.renderRegion,
+      deployedGitCommit: env.deployedGitCommit,
+      nodeEnv: env.nodeEnv,
+    },
     // Diagnostic: show key lengths (never values) so you can verify .env loaded
     _debug: {
       deepgramKeyLength: env.deepgramApiKey?.length ?? 0,
       geminiKeyLength: env.geminiApiKey?.length ?? 0,
+      openaiKeyLength: env.openaiApiKey?.length ?? 0,
       mongoUriSet: Boolean(env.mongoUri),
       nodeEnv: env.nodeEnv,
     },

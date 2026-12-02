@@ -22,6 +22,7 @@ import {
   classifyProviderError,
   callGeminiWithFallback,
   callConfiguredModel,
+  getConfiguredGeminiCandidates,
   runMinimalGeminiDiagnostic,
 } from '../src/services/aiService.js';
 import {
@@ -739,13 +740,27 @@ test('AI provider diagnostics sanitize keys, classify location/credit errors, an
     }
   );
 
-  // Diagnostic wrapper captures sanitized FAILED_PRECONDITION status
+  // Deprecated gemini-2.0-flash must never appear in default fallback candidates
+  const candidates = getConfiguredGeminiCandidates();
+  assert.ok(candidates.length >= 1);
+  assert.equal(candidates.includes('gemini-2.0-flash'), false);
+
+  // Diagnostic wrapper captures sanitized FAILED_PRECONDITION status + outbound/Render info
   const diag = await runMinimalGeminiDiagnostic({
     _generateContent: async () => {
       throw locErr;
     },
+    _fetch: async () => ({
+      ok: true,
+      json: async () => ({ ip: '203.0.113.10', country: 'US', region: 'Oregon' }),
+    }),
   });
   assert.equal(diag.ok, false);
   assert.equal(diag.httpStatus, 400);
+  assert.equal(diag.classification, 'location_restricted');
   assert.equal(diag.category, 'location_restricted');
+  assert.ok(diag.selectedModel);
+  assert.equal(diag.outboundNetwork.ip, '203.0.113.10');
+  assert.equal(diag.outboundNetwork.country, 'US');
+  assert.equal(typeof diag.deployment.isRenderBackend, 'boolean');
 });

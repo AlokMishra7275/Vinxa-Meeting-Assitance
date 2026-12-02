@@ -495,24 +495,18 @@ function withTimeout(promise, ms, label) {
   ]);
 }
 
+export function getConfiguredGeminiCandidates() {
+  const fallbackList = Array.isArray(env.geminiFallbackModels) ? env.geminiFallbackModels : [];
+  return [...new Set([env.geminiModel, ...fallbackList].map((m) => String(m || '').trim()).filter(Boolean))];
+}
+
 export async function callGeminiWithFallback(prompt, { _generateContent = null } = {}) {
   if (!env.geminiApiKey && typeof _generateContent !== 'function') {
     throw new Error('GEMINI_API_KEY is not configured on the server.');
   }
 
   const ai = typeof _generateContent === 'function' ? null : new GoogleGenAI({ apiKey: env.geminiApiKey });
-  const candidates = [
-    ...new Set([
-      env.geminiModel,
-      'gemini-3.5-flash-lite',
-      'gemini-3.1-flash-lite',
-      'gemini-flash-lite-latest',
-      'gemini-3-flash-preview',
-      'gemini-3.8-flash',
-      'gemini-3.7-flash',
-      'gemini-3.5-flash',
-    ].filter(Boolean)),
-  ];
+  const candidates = getConfiguredGeminiCandidates();
 
   let lastError = null;
   for (const model of candidates) {
@@ -1104,24 +1098,66 @@ Return valid JSON:
   }
 }
 
+export async function getOutboundNetworkInfo({ _fetch = null } = {}) {
+  const fetchFn = typeof _fetch === 'function' ? _fetch : fetch;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3000);
+    const res = await fetchFn('https://ipinfo.io/json', { signal: controller.signal });
+    clearTimeout(timer);
+    if (!res?.ok) {
+      return { available: false, ip: null, country: null, region: null };
+    }
+    const info = await res.json();
+    return {
+      available: Boolean(info?.ip || info?.country),
+      ip: info?.ip || null,
+      country: info?.country || null,
+      region: info?.region || null,
+    };
+  } catch {
+    return { available: false, ip: null, country: null, region: null };
+  }
+}
+
 /**
  * Sends a minimal text-only Gemini request and returns sanitized diagnostics
  * (without ever exposing API keys, tokens, or credentials).
  */
-export async function runMinimalGeminiDiagnostic({ _generateContent = null } = {}) {
+export async function runMinimalGeminiDiagnostic({
+  _generateContent = null,
+  _fetch = null,
+  includeNetworkInfo = true,
+} = {}) {
   const endpointMode =
     process.env.GOOGLE_GENAI_USE_VERTEXAI === 'true'
       ? 'Vertex AI'
       : 'Google AI Studio (generativelanguage.googleapis.com)';
   const keyConfigured = Boolean(env.geminiApiKey);
+  const deployment = {
+    isRenderBackend: Boolean(env.isRenderBackend),
+    renderRegion: env.renderRegion || null,
+    deployedGitCommit: env.deployedGitCommit || null,
+    nodeEnv: env.nodeEnv,
+  };
+  const fallbackModels = getConfiguredGeminiCandidates();
+  const outboundNetwork = includeNetworkInfo
+    ? await getOutboundNetworkInfo({ _fetch })
+    : { available: false, ip: null, country: null, region: null };
+
   if (!keyConfigured && typeof _generateContent !== 'function') {
     return {
       ok: false,
       configured: false,
       model: env.geminiModel,
+      selectedModel: env.geminiModel,
+      fallbackModels,
       endpointMode,
       httpStatus: null,
+      classification: 'missing_key',
       category: 'missing_key',
+      outboundNetwork,
+      deployment,
       userMessage: 'GEMINI_API_KEY is not configured on the server.',
     };
   }
@@ -1144,9 +1180,14 @@ export async function runMinimalGeminiDiagnostic({ _generateContent = null } = {
       ok: true,
       configured: true,
       model: env.geminiModel,
+      selectedModel: env.geminiModel,
+      fallbackModels,
       endpointMode,
       httpStatus: 200,
+      classification: 'success',
       category: 'success',
+      outboundNetwork,
+      deployment,
       responseLength: String(response?.text || '').length,
     };
   } catch (err) {
@@ -1155,10 +1196,15 @@ export async function runMinimalGeminiDiagnostic({ _generateContent = null } = {
       ok: false,
       configured: keyConfigured,
       model: env.geminiModel,
+      selectedModel: env.geminiModel,
+      fallbackModels,
       endpointMode,
       httpStatus: info.httpStatus,
       apiStatus: info.apiStatus,
+      classification: info.category,
       category: info.category,
+      outboundNetwork,
+      deployment,
       userMessage: info.userMessage,
       sanitizedDetail: info.sanitizedDetail,
     };

@@ -49,6 +49,33 @@ const configuredOrigins = [
 
 const rawOrigins = [...new Set([...DEFAULT_ALLOWED_ORIGINS, ...configuredOrigins])];
 
+const DEFAULT_GEMINI_FALLBACK_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-flash-lite-latest',
+  'gemini-3-flash-preview',
+  'gemini-3.8-flash',
+  'gemini-3.7-flash',
+  'gemini-3.5-flash',
+];
+
+const DEPRECATED_GEMINI_MODELS = new Set(['gemini-2.0-flash', 'models/gemini-2.0-flash']);
+
+function parseGeminiFallbackModels(rawValue) {
+  const parsed = String(rawValue || '')
+    .split(',')
+    .map((m) => m.trim())
+    .filter((m) => m && !DEPRECATED_GEMINI_MODELS.has(m.toLowerCase()));
+  return parsed.length > 0 ? [...new Set(parsed)] : [...DEFAULT_GEMINI_FALLBACK_MODELS];
+}
+
+const rawGeminiModel = String(process.env.GEMINI_MODEL || '').trim();
+if (DEPRECATED_GEMINI_MODELS.has(rawGeminiModel.toLowerCase())) {
+  console.warn(
+    `[ENV] Warning: GEMINI_MODEL is set to deprecated "${rawGeminiModel}". Fallback models will be used if it returns 404.`
+  );
+}
+
 export const env = {
   port: Number(process.env.PORT) || 5000,
   nodeEnv: process.env.NODE_ENV || 'development',
@@ -60,9 +87,18 @@ export const env = {
   deepgramApiKey: process.env.DEEPGRAM_API_KEY || '',
   aiProvider: (process.env.AI_PROVIDER || 'auto').toLowerCase(),
   geminiApiKey: process.env.GEMINI_API_KEY || '',
-  geminiModel: process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
+  geminiModel: rawGeminiModel || 'gemini-3.5-flash-lite',
+  geminiFallbackModels: parseGeminiFallbackModels(process.env.GEMINI_FALLBACK_MODELS),
   openaiApiKey: process.env.OPENAI_API_KEY || '',
   openaiModel: process.env.OPENAI_MODEL || 'gpt-4o-mini',
+  isRenderBackend: Boolean(
+    process.env.RENDER ||
+      process.env.RENDER_SERVICE_ID ||
+      process.env.RENDER_EXTERNAL_URL ||
+      process.env.RENDER_INSTANCE_ID
+  ),
+  renderRegion: process.env.RENDER_REGION || null,
+  deployedGitCommit: process.env.RENDER_GIT_COMMIT || process.env.GIT_COMMIT || null,
 };
 
 export function getProviderReadiness() {
@@ -81,5 +117,8 @@ export function getProviderReadiness() {
     sttProvider: env.deepgramApiKey ? 'deepgram' : null,
     aiConfigured: Boolean(activeAiProvider),
     aiProvider: activeAiProvider,
+    geminiModel: env.geminiModel,
+    geminiFallbackModels: env.geminiFallbackModels,
+    openaiModel: env.openaiModel,
   };
 }

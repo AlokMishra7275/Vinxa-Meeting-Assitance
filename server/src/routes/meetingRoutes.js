@@ -6,6 +6,7 @@ import { User } from '../models/User.js';
 import { requireAuth } from '../middleware/auth.js';
 import {
   generateMeetingNotes,
+  runMinimalGeminiDiagnostic,
   sanitizeProviderText,
   searchMeetingsWithAI,
   translateTranscriptSegments,
@@ -260,6 +261,17 @@ router.post('/search', async (req, res) => {
   } catch (err) {
     console.error('[Meetings] Search error:', err);
     return res.status(500).json({ error: 'Search failed.' });
+  }
+});
+
+// Authenticated safe AI provider diagnostic (selected model, HTTP status, classification, egress IP/country, Render status)
+router.get('/ai-diagnostic', async (_req, res) => {
+  try {
+    const diagnostic = await runMinimalGeminiDiagnostic({ includeNetworkInfo: true });
+    return res.json({ diagnostic });
+  } catch (err) {
+    const safeError = sanitizeProviderText(err?.message || 'AI diagnostic failed.');
+    return res.status(500).json({ error: safeError });
   }
 });
 
