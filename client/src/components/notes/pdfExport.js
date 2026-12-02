@@ -1,7 +1,7 @@
-import { jsPDF } from 'jspdf';
 import { formatDurationHuman, formatMeetingDateTime } from '../../utils/formatters.js';
 
-export function exportMeetingToPdf(meeting) {
+export async function exportMeetingToPdf(meeting) {
+  const { jsPDF } = await import('jspdf');
   const doc = new jsPDF({ unit: 'pt', format: 'a4' });
   const pageWidth = doc.internal.pageSize.getWidth();
   const pageHeight = doc.internal.pageSize.getHeight();

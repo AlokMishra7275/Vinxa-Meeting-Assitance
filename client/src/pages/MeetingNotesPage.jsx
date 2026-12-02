@@ -58,6 +58,7 @@ export function MeetingNotesPage() {
   const [selectedOutputLanguage, setSelectedOutputLanguage] = useState('same');
   const [selectedTemplate, setSelectedTemplate] = useState('general');
   const [copied, setCopied] = useState(false);
+  const [exportingPdf, setExportingPdf] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
 
   // Highlights jump & bookmark state
@@ -625,11 +626,25 @@ export function MeetingNotesPage() {
               </button>
               <button
                 type="button"
-                onClick={() => exportMeetingToPdf(meeting)}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-slate-200 text-xs font-medium transition-colors cursor-pointer"
+                disabled={exportingPdf}
+                onClick={async () => {
+                  setExportingPdf(true);
+                  try {
+                    await exportMeetingToPdf(meeting);
+                  } catch (err) {
+                    setError(err?.message || 'Failed to export PDF.');
+                  } finally {
+                    setExportingPdf(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-slate-200 text-xs font-medium transition-colors cursor-pointer disabled:opacity-50"
               >
-                <Download className="w-3.5 h-3.5" />
-                {t('notes.downloadPdf')}
+                {exportingPdf ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Download className="w-3.5 h-3.5" />
+                )}
+                {exportingPdf ? 'Exporting...' : t('notes.downloadPdf')}
               </button>
               <button
                 type="button"
