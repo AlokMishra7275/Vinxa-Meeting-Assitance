@@ -114,10 +114,18 @@ function matchesMeetingFilters(m, { q, participant, from, to, template, status }
   return true;
 }
 
-// List meetings + search filters + database-backed analytics
+// List meetings + search filters + sorting + database-backed analytics
 router.get('/', async (req, res) => {
   try {
-    const { q = '', participant = '', from = '', to = '', template = '', status = '' } = req.query;
+    const {
+      q = '',
+      participant = '',
+      from = '',
+      to = '',
+      template = '',
+      status = '',
+      sort = 'newest',
+    } = req.query;
 
     const rawMeetings = await Meeting.find({ ownerId: req.user.id })
       .sort({ createdAt: -1 })
@@ -140,7 +148,19 @@ router.get('/', async (req, res) => {
       .map(({ transcript, ...rest }) => ({
         ...rest,
         segmentCount: Array.isArray(transcript) ? transcript.length : 0,
+        highlightCount: Array.isArray(rest.notes?.highlights) ? rest.notes.highlights.length : 0,
+        actionItemCount: Array.isArray(rest.notes?.actionItems) ? rest.notes.actionItems.length : 0,
       }));
+
+    if (sort === 'oldest') {
+      filtered.sort((a, b) => new Date(a.startedAt || a.createdAt || 0) - new Date(b.startedAt || b.createdAt || 0));
+    } else if (sort === 'longest') {
+      filtered.sort((a, b) => (b.durationSeconds || 0) - (a.durationSeconds || 0));
+    } else if (sort === 'most_segments') {
+      filtered.sort((a, b) => (b.segmentCount || 0) - (a.segmentCount || 0));
+    } else if (sort === 'title_asc') {
+      filtered.sort((a, b) => String(a.title || '').localeCompare(String(b.title || '')));
+    }
 
     return res.json({
       meetings: filtered,

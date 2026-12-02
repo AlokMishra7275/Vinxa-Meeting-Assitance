@@ -226,6 +226,7 @@ export function RecordWorkspacePage() {
     if (socketRef.current) {
       socketRef.current.removeAllListeners();
       socketRef.current.io?.off?.('reconnect_attempt');
+      socketRef.current.io?.off?.('reconnect_failed');
       socketRef.current.disconnect();
       socketRef.current = null;
     }
@@ -295,6 +296,22 @@ export function RecordWorkspacePage() {
 
     socket.io.on('reconnect_attempt', () => {
       setSocketState('reconnecting');
+    });
+
+    socket.io.on('reconnect_failed', () => {
+      setSocketState('error');
+      setErrorBanner(
+        'Unable to reconnect to the streaming server automatically. Your transcript is preserved locally — stop recording or refresh to recover.'
+      );
+    });
+
+    socket.on('connect_error', (err) => {
+      if (statusRef.current === RECORDING_STATES.RECORDING || statusRef.current === RECORDING_STATES.PAUSED) {
+        setSocketState('reconnecting');
+      } else {
+        setSocketState('disconnected');
+      }
+      console.warn('[Socket] Connection error:', err?.message || 'unknown');
     });
 
     socket.on('stt-status', (payload) => {
@@ -1281,6 +1298,16 @@ export function RecordWorkspacePage() {
                   <>
                     <Loader2 className="w-3.5 h-3.5 text-amber-400 animate-spin" />
                     <span className="text-amber-300">{t('record.reconnecting')}</span>
+                  </>
+                ) : socketState === 'error' ? (
+                  <>
+                    <WifiOff className="w-3.5 h-3.5 text-rose-400" />
+                    <span className="text-rose-300">Connection Lost</span>
+                  </>
+                ) : isSessionActive ? (
+                  <>
+                    <WifiOff className="w-3.5 h-3.5 text-amber-400" />
+                    <span className="text-amber-300">Disconnected</span>
                   </>
                 ) : (
                   <>

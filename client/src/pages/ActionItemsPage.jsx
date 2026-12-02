@@ -13,6 +13,7 @@ import {
   ExternalLink,
   Plus,
   X,
+  Trash2,
 } from 'lucide-react';
 import { api } from '../services/api.js';
 import { formatMeetingDate } from '../utils/formatters.js';
@@ -44,6 +45,8 @@ export function ActionItemsPage() {
   const [dispatchingKey, setDispatchingKey] = useState(null);
   const [editingKey, setEditingKey] = useState(null);
   const [editDraft, setEditDraft] = useState(null);
+  const [confirmDeleteKey, setConfirmDeleteKey] = useState(null);
+  const [deletingKey, setDeletingKey] = useState(null);
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [creatingTask, setCreatingTask] = useState(false);
   const [newTaskDraft, setNewTaskDraft] = useState({
@@ -167,6 +170,33 @@ export function ActionItemsPage() {
     } catch (err) {
       setError(err.response?.data?.error || 'Could not update action item.');
     }
+  };
+
+  const handleDeleteItem = async (meetingId, itemId) => {
+    const key = `${meetingId}:${itemId}`;
+    setDeletingKey(key);
+    setError('');
+    try {
+      await api.delete(`/meetings/${meetingId}/action-items/${itemId}`);
+      setItems((prev) => prev.filter((it) => !(it._id === itemId && it.meetingId === meetingId)));
+      setConfirmDeleteKey(null);
+    } catch (err) {
+      setError(err.response?.data?.error || 'Failed to delete action item.');
+    } finally {
+      setDeletingKey(null);
+    }
+  };
+
+  const hasFilters = Boolean(
+    query.trim() || statusFilter !== 'all' || priorityFilter !== 'all' || deadlineFilter !== 'all' || assigneeFilter.trim()
+  );
+
+  const clearFilters = () => {
+    setQuery('');
+    setStatusFilter('all');
+    setPriorityFilter('all');
+    setDeadlineFilter('all');
+    setAssigneeFilter('');
   };
 
   const handleSendWebhook = async (item) => {
@@ -407,14 +437,25 @@ export function ActionItemsPage() {
             className="flex-1 min-w-0 px-2.5 py-2 rounded-lg bg-[#090d16] border border-white/[0.1] text-xs text-white placeholder-slate-500"
           />
           <select
+            aria-label="Filter by deadline"
             value={deadlineFilter}
             onChange={(e) => setDeadlineFilter(e.target.value)}
-            className="px-2 py-2 rounded-lg bg-[#090d16] border border-white/[0.1] text-xs text-slate-200"
+            className="flex-1 min-w-0 px-2 py-2 rounded-lg bg-[#090d16] border border-white/[0.1] text-xs text-slate-200"
           >
             <option value="all">Any Due</option>
             <option value="specified">Has Deadline</option>
             <option value="unspecified">Unspecified</option>
           </select>
+          {hasFilters && (
+            <button
+              type="button"
+              aria-label="Clear task filters"
+              onClick={clearFilters}
+              className="p-2 rounded-lg bg-white/[0.06] hover:bg-white/[0.1] text-slate-300 cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
       </div>
 
@@ -423,8 +464,19 @@ export function ActionItemsPage() {
           <Loader2 className="w-6 h-6 text-indigo-400 animate-spin" />
         </div>
       ) : filtered.length === 0 ? (
-        <div className="p-10 rounded-2xl bg-[#0e1422] border border-dashed border-white/[0.1] text-center text-sm text-slate-400">
-          No action items match your filters.
+        <div className="p-10 rounded-2xl bg-[#0e1422] border border-dashed border-white/[0.1] text-center space-y-3">
+          <p className="text-sm text-slate-400">
+            {items.length === 0 ? 'No action items recorded yet.' : 'No action items match your filters.'}
+          </p>
+          {hasFilters && (
+            <button
+              type="button"
+              onClick={clearFilters}
+              className="px-4 py-2 rounded-lg bg-white/[0.08] hover:bg-white/[0.12] text-xs font-medium text-white cursor-pointer"
+            >
+              Reset Filters
+            </button>
+          )}
         </div>
       ) : (
         <div className="space-y-3">
@@ -608,6 +660,35 @@ export function ActionItemsPage() {
                       >
                         Edit
                       </button>
+
+                      {confirmDeleteKey === key ? (
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={deletingKey === key}
+                            onClick={() => handleDeleteItem(item.meetingId, item._id)}
+                            className="px-2 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-xs text-white cursor-pointer disabled:opacity-50"
+                          >
+                            {deletingKey === key ? '...' : 'Confirm'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteKey(null)}
+                            className="px-2 py-1.5 rounded-lg bg-white/[0.06] text-xs text-slate-300 cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          aria-label={`Delete task ${item.task}`}
+                          onClick={() => setConfirmDeleteKey(key)}
+                          className="p-1.5 rounded-lg text-slate-500 hover:text-rose-300 hover:bg-rose-500/10 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
 
                       {webhooks.length > 0 && (
                         <button

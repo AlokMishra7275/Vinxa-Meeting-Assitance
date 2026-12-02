@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   Mic,
@@ -12,11 +12,14 @@ import {
   ListTodo,
   Bookmark,
   MessageSquareText,
+  Search,
+  RefreshCw,
 } from 'lucide-react';
 import { api } from '../services/api.js';
 import { useAuth } from '../context/AuthContext.jsx';
 import { useI18n } from '../context/I18nContext.jsx';
 import { formatDurationHuman, formatMeetingDate } from '../utils/formatters.js';
+import { formatLanguageDisplay } from '../utils/languages.js';
 import { StatusBadge } from '../components/ui/StatusBadge.jsx';
 
 export function DashboardOverview() {
@@ -26,29 +29,48 @@ export function DashboardOverview() {
   const [stats, setStats] = useState({ totalMeetings: 0, totalDurationSeconds: 0, completedCount: 0 });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [quickSearch, setQuickSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState('all');
+  const [sortBy, setSortBy] = useState('newest');
+
+  const loadDashboard = useCallback(async () => {
+    setLoading(true);
+    setError('');
+    try {
+      const { data } = await api.get('/meetings');
+      setMeetings(data.meetings || []);
+      setStats(data.stats || { totalMeetings: 0, totalDurationSeconds: 0, completedCount: 0 });
+    } catch (err) {
+      setError(err.response?.data?.error || t('dashboard.loadError'));
+    } finally {
+      setLoading(false);
+    }
+  }, [t]);
 
   useEffect(() => {
-    let mounted = true;
-    async function load() {
-      try {
-        const { data } = await api.get('/meetings');
-        if (mounted) {
-          setMeetings(data.meetings || []);
-          setStats(data.stats || { totalMeetings: 0, totalDurationSeconds: 0, completedCount: 0 });
-        }
-      } catch (err) {
-        if (mounted) setError(err.response?.data?.error || t('dashboard.loadError'));
-      } finally {
-        if (mounted) setLoading(false);
-      }
-    }
-    load();
-    return () => {
-      mounted = false;
-    };
-  }, []);
+    loadDashboard();
+  }, [loadDashboard]);
 
-  const recentMeetings = meetings.slice(0, 6);
+  const recentMeetings = useMemo(() => {
+    const q = quickSearch.trim().toLowerCase();
+    const list = meetings.filter((m) => {
+      if (statusFilter !== 'all' && m.status !== statusFilter) return false;
+      if (q) {
+        const text = `${m.title || ''} ${m.notes?.summary || ''} ${(m.notes?.participants || []).join(' ')}`.toLowerCase();
+        if (!text.includes(q)) return false;
+      }
+      return true;
+    });
+    if (sortBy === 'longest') {
+      return [...list].sort((a, b) => (b.durationSeconds || 0) - (a.durationSeconds || 0)).slice(0, 6);
+    }
+    if (sortBy === 'oldest') {
+      return [...list]
+        .sort((a, b) => new Date(a.startedAt || a.createdAt || 0) - new Date(b.startedAt || b.createdAt || 0))
+        .slice(0, 6);
+    }
+    return list.slice(0, 6);
+  }, [meetings, quickSearch, statusFilter, sortBy]);
 
   return (
     <div className="space-y-8">
@@ -71,8 +93,16 @@ export function DashboardOverview() {
       </div>
 
       {error && (
-        <div className="p-4 rounded-xl bg-rose-500/10 border border-rose-500/25 text-sm text-rose-200">
-          {error}
+        <div className="p-4 rounded-xl bg-rose-500/10 border border-rose-500/25 text-sm text-rose-200 flex items-center justify-between gap-3">
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={loadDashboard}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-xs font-medium text-rose-100 cursor-pointer shrink-0"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            Retry
+          </button>
         </div>
       )}
 
@@ -205,7 +235,7 @@ export function DashboardOverview() {
       {/* Recent Meetings & Activity */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <div className="lg:col-span-2 space-y-4">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <h2 className="text-base font-semibold text-white">{t('dashboard.recentMeetings')}</h2>
             <Link
               to="/app/meetings"
@@ -215,6 +245,43 @@ export function DashboardOverview() {
               <ArrowRight className="w-3.5 h-3.5" />
             </Link>
           </div>
+
+          {!loading && meetings.length > 0 && (
+            <div className="flex flex-col sm:flex-row gap-2.5">
+              <div className="relative flex-1">
+                <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  aria-label="Filter recent meetings"
+                  value={quickSearch}
+                  onChange={(e) => setQuickSearch(e.target.value)}
+                  placeholder="Quick filter recent meetings..."
+                  className="w-full pl-8 pr-3 py-2 rounded-xl bg-[#0e1422] border border-white/[0.08] text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500/50"
+                />
+              </div>
+              <select
+                aria-label="Filter by status"
+                value={statusFilter}
+                onChange={(e) => setStatusFilter(e.target.value)}
+                className="px-3 py-2 rounded-xl bg-[#0e1422] border border-white/[0.08] text-xs text-slate-200"
+              >
+                <option value="all">All Status</option>
+                <option value="completed">Completed</option>
+                <option value="processing">Processing</option>
+                <option value="paused">Paused</option>
+              </select>
+              <select
+                aria-label="Sort recent meetings"
+                value={sortBy}
+                onChange={(e) => setSortBy(e.target.value)}
+                className="px-3 py-2 rounded-xl bg-[#0e1422] border border-white/[0.08] text-xs text-slate-200"
+              >
+                <option value="newest">Newest</option>
+                <option value="oldest">Oldest</option>
+                <option value="longest">Longest</option>
+              </select>
+            </div>
+          )}
 
           {loading ? (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -230,14 +297,31 @@ export function DashboardOverview() {
               <div className="w-11 h-11 rounded-full bg-indigo-500/15 text-indigo-300 flex items-center justify-center mx-auto">
                 <Mic className="w-5 h-5" />
               </div>
-              <h3 className="text-base font-medium text-white">{t('dashboard.noMeetingsYet')}</h3>
-              <p className="text-sm text-slate-400 max-w-sm mx-auto">{t('dashboard.noMeetingsDesc')}</p>
-              <Link
-                to="/app/record"
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-medium mt-2"
-              >
-                {t('dashboard.startFirstRecording')}
-              </Link>
+              <h3 className="text-base font-medium text-white">
+                {meetings.length > 0 ? 'No recent meetings match your filter' : t('dashboard.noMeetingsYet')}
+              </h3>
+              <p className="text-sm text-slate-400 max-w-sm mx-auto">
+                {meetings.length > 0 ? 'Try clearing your quick filter or view all meetings.' : t('dashboard.noMeetingsDesc')}
+              </p>
+              {meetings.length > 0 ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQuickSearch('');
+                    setStatusFilter('all');
+                  }}
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-white/[0.08] hover:bg-white/[0.12] text-white text-sm font-medium mt-2 cursor-pointer"
+                >
+                  Clear Filters
+                </button>
+              ) : (
+                <Link
+                  to="/app/record"
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-medium mt-2"
+                >
+                  {t('dashboard.startFirstRecording')}
+                </Link>
+              )}
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -251,6 +335,11 @@ export function DashboardOverview() {
                       <h3 className="text-sm font-semibold text-white line-clamp-1">{m.title}</h3>
                       <StatusBadge status={m.status} />
                     </div>
+                    {m.notes?.summary && (
+                      <p className="text-xs text-slate-400 line-clamp-2 leading-relaxed">
+                        {m.notes.summary}
+                      </p>
+                    )}
                     <div className="flex flex-wrap items-center gap-3 text-xs text-slate-400">
                       <span className="inline-flex items-center gap-1">
                         <Calendar className="w-3.5 h-3.5" />
@@ -264,6 +353,21 @@ export function DashboardOverview() {
                         <Users className="w-3.5 h-3.5" />
                         {t('dashboard.speakersCount', { count: m.speakerCount || 0 })}
                       </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                      <span className="px-2 py-0.5 rounded bg-white/[0.04] border border-white/[0.07] text-slate-300">
+                        {formatLanguageDisplay(m.transcriptLanguage || 'en')}
+                      </span>
+                      {typeof m.segmentCount === 'number' && (
+                        <span className="px-2 py-0.5 rounded bg-white/[0.04] border border-white/[0.07] text-slate-400 font-mono">
+                          {m.segmentCount} lines
+                        </span>
+                      )}
+                      {(m.highlightCount || 0) > 0 && (
+                        <span className="px-2 py-0.5 rounded bg-amber-500/10 border border-amber-500/20 text-amber-300">
+                          {m.highlightCount} highlights
+                        </span>
+                      )}
                     </div>
                   </div>
 

@@ -24,6 +24,8 @@ import {
   Activity,
   FileText,
   FileCode2,
+  Search,
+  X,
 } from 'lucide-react';
 import { api } from '../services/api.js';
 import { useI18n } from '../context/I18nContext.jsx';
@@ -82,12 +84,14 @@ export function MeetingNotesPage() {
   const [selectedWebhookId, setSelectedWebhookId] = useState('');
   const [sendingItemId, setSendingItemId] = useState(null);
 
-  // Non-destructive transcript translation state
+  // Non-destructive transcript translation & search state
   const [translateTarget, setTranslateTarget] = useState('en');
   const [translating, setTranslating] = useState(false);
   const [translatingSegmentId, setTranslatingSegmentId] = useState(null);
   const [activeTranslationLang, setActiveTranslationLang] = useState('original');
   const [translationViewMode, setTranslationViewMode] = useState('side_by_side');
+  const [transcriptSearch, setTranscriptSearch] = useState('');
+  const [transcriptSpeakerFilter, setTranscriptSpeakerFilter] = useState('all');
 
   const fetchMeeting = useCallback(async () => {
     try {
@@ -443,6 +447,28 @@ export function MeetingNotesPage() {
     () => (meeting?.translations || []).some((tr) => tr.targetLanguage === translateTarget),
     [meeting?.translations, translateTarget]
   );
+
+  const transcriptSpeakers = useMemo(() => {
+    const list = (meeting?.transcript || []).map((s) => s.speaker).filter(Boolean);
+    return [...new Set(list)];
+  }, [meeting?.transcript]);
+
+  const filteredTranscript = useMemo(() => {
+    const q = transcriptSearch.trim().toLowerCase();
+    return (meeting?.transcript || []).filter((seg) => {
+      if (transcriptSpeakerFilter !== 'all' && seg.speaker !== transcriptSpeakerFilter) {
+        return false;
+      }
+      if (q) {
+        const translatedRow = activeTranslation?.segments?.find(
+          (ts) => ts.segmentId === seg.segmentId
+        );
+        const hay = `${seg.speaker || ''} ${seg.timestampLabel || ''} ${seg.text || ''} ${translatedRow?.translatedText || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [meeting?.transcript, transcriptSpeakerFilter, transcriptSearch, activeTranslation]);
 
   if (loading) {
     return (
@@ -1399,6 +1425,47 @@ export function MeetingNotesPage() {
               </div>
             )}
 
+            {(meeting.transcript?.length || 0) > 0 && (
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative flex-1 min-w-[140px]">
+                  <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    aria-label="Search transcript"
+                    value={transcriptSearch}
+                    onChange={(e) => setTranscriptSearch(e.target.value)}
+                    placeholder="Search transcript lines..."
+                    className="w-full pl-8 pr-7 py-1.5 rounded-lg bg-[#090d16] border border-white/[0.1] text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500/50"
+                  />
+                  {transcriptSearch && (
+                    <button
+                      type="button"
+                      aria-label="Clear transcript search"
+                      onClick={() => setTranscriptSearch('')}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
+                {transcriptSpeakers.length > 1 && (
+                  <select
+                    aria-label="Filter transcript by speaker"
+                    value={transcriptSpeakerFilter}
+                    onChange={(e) => setTranscriptSpeakerFilter(e.target.value)}
+                    className="px-2.5 py-1.5 rounded-lg bg-[#090d16] border border-white/[0.1] text-xs text-slate-200"
+                  >
+                    <option value="all">All Speakers</option>
+                    {transcriptSpeakers.map((sp) => (
+                      <option key={sp} value={sp}>
+                        {sp}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+            )}
+
             {(meeting.translations || []).length > 0 && (
               <div className="space-y-1.5">
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -1464,7 +1531,22 @@ export function MeetingNotesPage() {
 
           <div className="flex-1 overflow-y-auto space-y-3 pr-1">
             {meeting.transcript?.length ? (
-              meeting.transcript.map((seg) => {
+              filteredTranscript.length === 0 ? (
+                <div className="p-6 text-center space-y-2">
+                  <p className="text-xs text-slate-400">No transcript segments match your search or speaker filter.</p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTranscriptSearch('');
+                      setTranscriptSpeakerFilter('all');
+                    }}
+                    className="px-3 py-1 rounded-lg bg-white/[0.06] text-xs text-slate-200 cursor-pointer"
+                  >
+                    Clear Transcript Filter
+                  </button>
+                </div>
+              ) : (
+              filteredTranscript.map((seg) => {
                 const palette = getSpeakerColor(seg.speaker);
                 const isHighlighted = highlightedSegmentId === seg.segmentId;
                 const translatedRow = activeTranslation?.segments?.find(
@@ -1524,16 +1606,19 @@ export function MeetingNotesPage() {
                       </div>
                     </div>
                     {showOriginal && (
-                      <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">{seg.text}</p>
+                      <p dir="auto" className="text-xs sm:text-sm text-slate-300 leading-relaxed">
+                        {seg.text}
+                      </p>
                     )}
                     {showTranslated && (
-                      <p className="text-xs sm:text-sm text-indigo-200/95 bg-indigo-500/[0.08] border-l-2 border-indigo-400 pl-2.5 py-1 mt-1 rounded-r">
+                      <p dir="auto" className="text-xs sm:text-sm text-indigo-200/95 bg-indigo-500/[0.08] border-l-2 border-indigo-400 pl-2.5 py-1 mt-1 rounded-r">
                         {translatedRow.translatedText}
                       </p>
                     )}
                   </div>
                 );
               })
+              )
             ) : (
               <p className="text-sm text-slate-500">{t('notes.noTranscript')}</p>
             )}

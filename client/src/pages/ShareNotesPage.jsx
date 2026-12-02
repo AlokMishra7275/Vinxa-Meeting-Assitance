@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import {
   Calendar,
@@ -9,6 +9,9 @@ import {
   CheckCircle2,
   Loader2,
   ShieldAlert,
+  Search,
+  Printer,
+  X,
 } from 'lucide-react';
 import { api } from '../services/api.js';
 import { BrandLogo } from '../components/ui/BrandLogo.jsx';
@@ -25,6 +28,9 @@ export function ShareNotesPage() {
   const [error, setError] = useState('');
   const [errorStatus, setErrorStatus] = useState(null);
   const [copied, setCopied] = useState(false);
+  const [txQuery, setTxQuery] = useState('');
+  const [highlightedSegId, setHighlightedSegId] = useState(null);
+  const segRefs = useRef(new Map());
 
   useEffect(() => {
     let mounted = true;
@@ -59,6 +65,33 @@ export function ShareNotesPage() {
 
   const policy = meeting?.sharePolicy || {};
   const showTranscript = Boolean(policy.includeTranscript);
+  const filteredSharedTranscript = useMemo(() => {
+    const q = txQuery.trim().toLowerCase();
+    const list = meeting?.transcript || [];
+    if (!q) return list;
+    return list.filter((seg) =>
+      `${seg.speaker || ''} ${seg.timestampLabel || ''} ${seg.text || ''}`.toLowerCase().includes(q)
+    );
+  }, [meeting?.transcript, txQuery]);
+
+  const jumpToSharedSegment = (timestampLabel, segmentId) => {
+    if (!showTranscript || !meeting?.transcript?.length) return;
+    setTxQuery('');
+    const match =
+      (segmentId && meeting.transcript.find((s) => s.segmentId === segmentId)) ||
+      meeting.transcript.find((s) => s.timestampLabel === timestampLabel) ||
+      meeting.transcript.find((s) => s.timestampLabel >= timestampLabel);
+    const key = match?.segmentId || match?.timestampLabel;
+    if (!key) return;
+    setHighlightedSegId(key);
+    const node = segRefs.current.get(key);
+    if (node && typeof node.scrollIntoView === 'function') {
+      node.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+    setTimeout(() => {
+      setHighlightedSegId((cur) => (cur === key ? null : cur));
+    }, 4000);
+  };
 
   return (
     <div className="min-h-screen bg-[#090d16] text-slate-100">
@@ -72,14 +105,24 @@ export function ShareNotesPage() {
               Read-only Shared Notes
             </span>
             {!error && meeting && (
-              <button
-                type="button"
-                onClick={handleCopyLink}
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium transition-colors cursor-pointer"
-              >
-                {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                {copied ? 'Copied' : 'Copy Link'}
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.1] border border-white/[0.08] text-slate-200 text-xs font-medium transition-colors cursor-pointer"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  Print
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCopyLink}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium transition-colors cursor-pointer"
+                >
+                  {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copied ? 'Copied' : 'Copy Link'}
+                </button>
+              </>
             )}
           </div>
         </div>
@@ -285,11 +328,21 @@ export function ShareNotesPage() {
                         {meeting.notes.highlights.map((h, idx) => (
                           <div
                             key={idx}
-                            className="p-3 rounded-xl bg-[#090d16] border border-white/[0.06] space-y-1"
+                            onClick={() => showTranscript && jumpToSharedSegment(h.timestampLabel, h.segmentId)}
+                            className={`p-3 rounded-xl bg-[#090d16] border border-white/[0.06] space-y-1 ${
+                              showTranscript ? 'hover:border-indigo-500/40 cursor-pointer transition-colors' : ''
+                            }`}
                           >
-                            <div className="flex items-center justify-between text-xs">
-                              <span className="font-medium text-indigo-300">{h.speaker}</span>
-                              <span className="font-mono text-slate-500">[{h.timestampLabel}]</span>
+                            <div className="flex items-center justify-between gap-2 text-xs">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <span className="font-medium text-indigo-300">{h.speaker}</span>
+                                <span className="px-1.5 py-0.5 rounded bg-white/[0.05] text-[10px] capitalize text-slate-300">
+                                  {(h.category || 'key_point').replace('_', ' ')}
+                                </span>
+                              </div>
+                              <span className="font-mono text-slate-500">
+                                [{h.timestampLabel}]{showTranscript ? ' →' : ''}
+                              </span>
                             </div>
                             <p dir="auto" className="text-sm text-slate-200">{h.text}</p>
                             {h.note && <p dir="auto" className="text-xs text-amber-300/90">Note: {h.note}</p>}
@@ -305,39 +358,79 @@ export function ShareNotesPage() {
 
               {showTranscript && (
                 <section className="p-5 rounded-2xl bg-[#0e1422] border border-white/[0.08] flex flex-col max-h-[720px]">
-                  <h2 className="text-sm font-semibold text-white uppercase tracking-wider mb-3">
-                    Transcript ({meeting.transcript?.length || 0})
-                  </h2>
+                  <div className="flex flex-col gap-2.5 mb-3">
+                    <h2 className="text-sm font-semibold text-white uppercase tracking-wider">
+                      Transcript ({meeting.transcript?.length || 0})
+                    </h2>
+                    {(meeting.transcript?.length || 0) > 0 && (
+                      <div className="relative">
+                        <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="text"
+                          aria-label="Search shared transcript"
+                          value={txQuery}
+                          onChange={(e) => setTxQuery(e.target.value)}
+                          placeholder="Search transcript..."
+                          className="w-full pl-8 pr-7 py-1.5 rounded-lg bg-[#090d16] border border-white/[0.1] text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500/50"
+                        />
+                        {txQuery && (
+                          <button
+                            type="button"
+                            aria-label="Clear shared transcript search"
+                            onClick={() => setTxQuery('')}
+                            className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white cursor-pointer"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
                   <div className="flex-1 overflow-y-auto space-y-3 pr-1">
                     {meeting.transcript?.length ? (
-                      meeting.transcript.map((seg, idx) => {
-                        const palette = getSpeakerColor(seg.speaker);
-                        return (
-                          <div
-                            key={idx}
-                            className="p-3 rounded-lg bg-[#090d16] border border-white/[0.05] space-y-1"
-                          >
-                            <div className="flex items-center justify-between gap-2">
-                              <div className="flex items-center gap-2">
-                                <span className={`text-xs font-medium ${palette.text}`}>
-                                  {seg.speaker}
-                                </span>
-                                {seg.language && (
-                                  <span className="px-1.5 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/25 text-[10px] font-mono uppercase text-indigo-300">
-                                    {seg.language}
+                      filteredSharedTranscript.length === 0 ? (
+                        <p className="text-xs text-slate-400 py-4 text-center">
+                          No transcript lines match &ldquo;{txQuery}&rdquo;.
+                        </p>
+                      ) : (
+                        filteredSharedTranscript.map((seg, idx) => {
+                          const palette = getSpeakerColor(seg.speaker);
+                          const refKey = seg.segmentId || seg.timestampLabel || String(idx);
+                          const isTarget = highlightedSegId === refKey;
+                          return (
+                            <div
+                              key={idx}
+                              ref={(el) => {
+                                if (el) segRefs.current.set(refKey, el);
+                              }}
+                              className={`p-3 rounded-lg border space-y-1 transition-all ${
+                                isTarget
+                                  ? 'bg-indigo-500/15 border-amber-400 ring-1 ring-amber-400/50'
+                                  : 'bg-[#090d16] border-white/[0.05]'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-2">
+                                  <span className={`text-xs font-medium ${palette.text}`}>
+                                    {seg.speaker}
                                   </span>
-                                )}
+                                  {seg.language && (
+                                    <span className="px-1.5 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/25 text-[10px] font-mono uppercase text-indigo-300">
+                                      {seg.language}
+                                    </span>
+                                  )}
+                                </div>
+                                <span className="text-[11px] font-mono text-slate-500">
+                                  [{seg.timestampLabel}]
+                                </span>
                               </div>
-                              <span className="text-[11px] font-mono text-slate-500">
-                                [{seg.timestampLabel}]
-                              </span>
+                              <p dir="auto" className="text-xs sm:text-sm text-slate-300 leading-relaxed">
+                                {seg.text}
+                              </p>
                             </div>
-                            <p dir="auto" className="text-xs sm:text-sm text-slate-300 leading-relaxed">
-                              {seg.text}
-                            </p>
-                          </div>
-                        );
-                      })
+                          );
+                        })
+                      )
                     ) : (
                       <p className="text-sm text-slate-500">No transcript available.</p>
                     )}
