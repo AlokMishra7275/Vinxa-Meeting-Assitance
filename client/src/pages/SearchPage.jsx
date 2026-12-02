@@ -97,10 +97,16 @@ export function SearchPage() {
                   {m.matchingSegments?.length > 0 && (
                     <div className="space-y-1.5 pt-1">
                       {m.matchingSegments.map((seg, idx) => (
-                        <p key={idx} className="text-xs text-slate-300 bg-[#090d16] p-2.5 rounded-lg">
-                          <span className="font-mono text-slate-500">[{seg.timestampLabel}]</span>{' '}
+                        <Link
+                          key={idx}
+                          to={`/app/meetings/${m.meetingId}?ts=${encodeURIComponent(seg.timestampLabel || '')}${
+                            seg.segmentId ? `&segment=${encodeURIComponent(seg.segmentId)}` : ''
+                          }`}
+                          className="block text-xs text-slate-300 bg-[#090d16] hover:border-indigo-500/40 border border-transparent p-2.5 rounded-lg transition-colors"
+                        >
+                          <span className="font-mono text-indigo-300">[{seg.timestampLabel}]</span>{' '}
                           <strong className="text-indigo-300">{seg.speaker}:</strong> {seg.text}
-                        </p>
+                        </Link>
                       ))}
                     </div>
                   )}

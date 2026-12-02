@@ -9,6 +9,9 @@ import {
   ArrowRight,
   FileText,
   Activity,
+  ListTodo,
+  Bookmark,
+  MessageSquareText,
 } from 'lucide-react';
 import { api } from '../services/api.js';
 import { useAuth } from '../context/AuthContext.jsx';
@@ -103,6 +106,99 @@ export function DashboardOverview() {
           <p className="mt-3 text-3xl font-semibold text-white">
             {loading ? '—' : stats.completedCount}
           </p>
+        </div>
+      </div>
+
+      {/* Real MongoDB Analytics Row */}
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+        <div className="p-5 rounded-2xl bg-[#0e1422] border border-white/[0.08] space-y-3">
+          <div className="flex items-center justify-between text-xs font-medium text-slate-400">
+            <span>Transcript &amp; Highlights</span>
+            <MessageSquareText className="w-4 h-4 text-indigo-400" />
+          </div>
+          <div className="grid grid-cols-2 gap-3 pt-1">
+            <div className="p-3 rounded-xl bg-[#090d16] border border-white/[0.06]">
+              <p className="text-[11px] text-slate-400">Transcript Segments</p>
+              <p className="text-xl font-semibold text-white mt-0.5">
+                {loading ? '—' : stats.totalTranscriptSegments || 0}
+              </p>
+            </div>
+            <div className="p-3 rounded-xl bg-[#090d16] border border-white/[0.06]">
+              <p className="text-[11px] text-slate-400 flex items-center gap-1">
+                <Bookmark className="w-3 h-3 text-amber-400" /> Highlights
+              </p>
+              <p className="text-xl font-semibold text-white mt-0.5">
+                {loading ? '—' : stats.totalHighlights || 0}
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <Link
+          to="/app/tasks"
+          className="p-5 rounded-2xl bg-[#0e1422] border border-white/[0.08] hover:border-indigo-500/35 transition-colors space-y-3 block"
+        >
+          <div className="flex items-center justify-between text-xs font-medium text-slate-400">
+            <span>Action Items Progress ({stats.totalActionItems || 0})</span>
+            <ListTodo className="w-4 h-4 text-emerald-400" />
+          </div>
+          {stats.totalActionItems > 0 ? (
+            <>
+              <div className="h-2.5 rounded-full bg-white/[0.06] overflow-hidden flex">
+                <div
+                  className="bg-emerald-400 h-full"
+                  style={{
+                    width: `${Math.round(((stats.completedActionItems || 0) / stats.totalActionItems) * 100)}%`,
+                  }}
+                />
+                <div
+                  className="bg-sky-400 h-full"
+                  style={{
+                    width: `${Math.round(((stats.inProgressActionItems || 0) / stats.totalActionItems) * 100)}%`,
+                  }}
+                />
+              </div>
+              <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-300">
+                <span className="text-amber-300">{stats.pendingActionItems || 0} Pending</span>
+                <span className="text-sky-300">{stats.inProgressActionItems || 0} In Progress</span>
+                <span className="text-emerald-300">{stats.completedActionItems || 0} Completed</span>
+              </div>
+            </>
+          ) : (
+            <p className="text-xs text-slate-500 pt-2">No action items recorded yet.</p>
+          )}
+        </Link>
+
+        <div className="p-5 rounded-2xl bg-[#0e1422] border border-white/[0.08] space-y-3">
+          <div className="flex items-center justify-between text-xs font-medium text-slate-400">
+            <span>Meetings Over Time</span>
+            <Calendar className="w-4 h-4 text-sky-400" />
+          </div>
+          {stats.meetingsOverTime?.length > 0 ? (
+            <div className="flex items-end gap-1.5 h-16 pt-2">
+              {stats.meetingsOverTime.map((day) => {
+                const maxCount = Math.max(...stats.meetingsOverTime.map((d) => d.count), 1);
+                const heightPct = Math.max(18, Math.round((day.count / maxCount) * 100));
+                return (
+                  <div
+                    key={day.date}
+                    title={`${day.date}: ${day.count} meeting(s)`}
+                    className="flex-1 flex flex-col items-center justify-end h-full group"
+                  >
+                    <div
+                      className="w-full rounded-t bg-indigo-500/60 group-hover:bg-indigo-400 transition-colors"
+                      style={{ height: `${heightPct}%` }}
+                    />
+                    <span className="text-[9px] font-mono text-slate-500 mt-1">
+                      {day.date.slice(5)}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <p className="text-xs text-slate-500 pt-2">No meeting trend data yet.</p>
+          )}
         </div>
       </div>
 

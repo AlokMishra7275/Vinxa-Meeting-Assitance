@@ -14,15 +14,42 @@ const transcriptSegmentSchema = new mongoose.Schema(
   { _id: false }
 );
 
+const webhookDeliverySchema = new mongoose.Schema(
+  {
+    integrationId: { type: String, default: null },
+    integrationName: { type: String, default: '' },
+    integrationType: { type: String, enum: ['generic', 'jira', 'azure_devops'], default: 'generic' },
+    status: { type: String, enum: ['success', 'failed'], required: true },
+    idempotencyKey: { type: String, required: true },
+    externalId: { type: String, default: null },
+    externalUrl: { type: String, default: null },
+    attempts: { type: Number, default: 1 },
+    errorMessage: { type: String, default: '' },
+    dispatchedAt: { type: Date, default: Date.now },
+  },
+  { _id: false }
+);
+
 const actionItemSchema = new mongoose.Schema(
   {
     task: { type: String, required: true, trim: true },
+    description: { type: String, default: '', trim: true },
     assignee: { type: String, default: 'Unassigned', trim: true },
     deadline: { type: String, default: 'Unspecified', trim: true },
+    priority: {
+      type: String,
+      enum: ['low', 'medium', 'high'],
+      default: 'medium',
+    },
     status: {
       type: String,
       enum: ['pending', 'in_progress', 'completed'],
       default: 'pending',
+    },
+    sourceTimestamp: { type: String, default: null },
+    webhookDeliveries: {
+      type: [webhookDeliverySchema],
+      default: [],
     },
   },
   { _id: true }
@@ -41,14 +68,41 @@ const highlightSchema = new mongoose.Schema(
   {
     speaker: { type: String, default: 'Speaker 1' },
     text: { type: String, required: true },
+    note: { type: String, default: '', trim: true },
+    segmentId: { type: String, default: null },
+    startSeconds: { type: Number, default: 0 },
     timestampLabel: { type: String, default: '00:00:00' },
     category: {
       type: String,
       enum: ['decision', 'action', 'key_point', 'question'],
       default: 'key_point',
     },
+    isManual: { type: Boolean, default: false },
+    createdAt: { type: Date, default: Date.now },
   },
   { _id: true }
+);
+
+const translatedSegmentSchema = new mongoose.Schema(
+  {
+    segmentId: { type: String, required: true },
+    speaker: { type: String, default: 'Speaker 1' },
+    timestampLabel: { type: String, default: '00:00:00' },
+    originalText: { type: String, required: true },
+    translatedText: { type: String, required: true },
+  },
+  { _id: false }
+);
+
+const transcriptTranslationSchema = new mongoose.Schema(
+  {
+    targetLanguage: { type: String, required: true, trim: true },
+    targetLabel: { type: String, default: '' },
+    translatedAt: { type: Date, default: Date.now },
+    providerUsed: { type: String, default: null },
+    segments: { type: [translatedSegmentSchema], default: [] },
+  },
+  { _id: false }
 );
 
 const meetingSchema = new mongoose.Schema(
@@ -89,6 +143,18 @@ const meetingSchema = new mongoose.Schema(
       default: 'same',
       trim: true,
     },
+    template: {
+      type: String,
+      enum: [
+        'general',
+        'daily_standup',
+        'sprint_planning',
+        'client_meeting',
+        'interview',
+        'project_review',
+      ],
+      default: 'general',
+    },
     status: {
       type: String,
       enum: ['recording', 'paused', 'processing', 'completed', 'failed'],
@@ -116,6 +182,18 @@ const meetingSchema = new mongoose.Schema(
       type: [transcriptSegmentSchema],
       default: [],
     },
+    translations: {
+      type: [transcriptTranslationSchema],
+      default: [],
+    },
+    latencyMetrics: {
+      sampleCount: { type: Number, default: 0 },
+      avgEndToEndMs: { type: Number, default: null },
+      minEndToEndMs: { type: Number, default: null },
+      maxEndToEndMs: { type: Number, default: null },
+      lastMeasuredMs: { type: Number, default: null },
+      avgServerToSttMs: { type: Number, default: null },
+    },
     notes: {
       summary: { type: String, default: '' },
       keyPoints: { type: [String], default: [] },
@@ -135,6 +213,15 @@ const meetingSchema = new mongoose.Schema(
       token: { type: String, unique: true, sparse: true },
       createdAt: { type: Date, default: null },
       revokedAt: { type: Date, default: null },
+      expiresAt: { type: Date, default: null },
+      includeSummary: { type: Boolean, default: true },
+      includeKeyPoints: { type: Boolean, default: true },
+      includeDecisions: { type: Boolean, default: true },
+      includeActionItems: { type: Boolean, default: true },
+      includeDeadlines: { type: Boolean, default: false },
+      includeParticipants: { type: Boolean, default: false },
+      includeHighlights: { type: Boolean, default: false },
+      includeTranscript: { type: Boolean, default: false },
     },
     errorMessage: {
       type: String,

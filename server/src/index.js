@@ -12,6 +12,7 @@ import authRoutes from './routes/authRoutes.js';
 import meetingRoutes from './routes/meetingRoutes.js';
 import shareRoutes from './routes/shareRoutes.js';
 import healthRoutes from './routes/healthRoutes.js';
+import webhookRoutes from './routes/webhookRoutes.js';
 
 const allowedOriginSet = new Set(env.clientOrigins);
 
@@ -63,6 +64,7 @@ export function createApp() {
   app.use('/api/health', healthRoutes);
   app.use('/api/auth', authRoutes);
   app.use('/api/meetings', meetingRoutes);
+  app.use('/api/webhooks', webhookRoutes);
   app.use('/api/share', shareRoutes);
 
   app.use((req, res) => {

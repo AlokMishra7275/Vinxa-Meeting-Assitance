@@ -13,9 +13,14 @@ import {
   RotateCcw,
   Languages,
   Info,
+  BookmarkPlus,
+  Activity,
+  Volume2,
+  LayoutTemplate,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.jsx';
 import { useI18n } from '../context/I18nContext.jsx';
+import { api } from '../services/api.js';
 import { createRecordingSocket } from '../services/socket.js';
 import { VinxaAudioEngine, checkBrowserSupport } from '../services/audioEngine.js';
 import { recoveryStore } from '../services/recoveryStore.js';
@@ -28,6 +33,7 @@ import {
   TRANSCRIPT_LANGUAGES,
   getTranscriptLanguageMeta,
 } from '../utils/languages.js';
+import { MEETING_TEMPLATES } from '../utils/templates.js';
 import { formatDuration } from '../utils/formatters.js';
 import { StatusBadge } from '../components/ui/StatusBadge.jsx';
 import { AudioSourceSelector } from '../components/recording/AudioSourceSelector.jsx';
@@ -49,6 +55,7 @@ export function RecordWorkspacePage() {
   const [outputLanguage, setOutputLanguage] = useState(
     user?.preferences?.defaultOutputLanguage || 'same'
   );
+  const [template, setTemplate] = useState('general');
   const [status, setStatus] = useState(RECORDING_STATES.IDLE);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [socketState, setSocketState] = useState('disconnected'); // disconnected | connected | reconnecting
@@ -58,14 +65,33 @@ export function RecordWorkspacePage() {
     tabLabel: null,
     mimeType: '',
   });
+  const [audioLevel, setAudioLevel] = useState({ peak: 0, average: 0 });
+  const [latencyStats, setLatencyStats] = useState({
+    lastMs: null,
+    avgMs: null,
+    minMs: null,
+    maxMs: null,
+    sampleCount: 0,
+    serverToSttMs: null,
+  });
+  const [highlightOpen, setHighlightOpen] = useState(false);
+  const [highlightNote, setHighlightNote] = useState('');
+  const [highlightCategory, setHighlightCategory] = useState('key_point');
+  const [highlightsSaved, setHighlightsSaved] = useState([]);
+  const [savingHighlight, setSavingHighlight] = useState(false);
   const [segments, setSegments] = useState([]);
   const [interimSegment, setInterimSegment] = useState(null);
   const [errorBanner, setErrorBanner] = useState('');
+  const [errorRecoverable, setErrorRecoverable] = useState(false);
+  const [audioWarning, setAudioWarning] = useState('');
   const [recoveryCandidate, setRecoveryCandidate] = useState(() => recoveryStore.load());
 
   const audioEngineRef = useRef(null);
   const socketRef = useRef(null);
   const meetingIdRef = useRef(null);
+  const clientSessionIdRef = useRef(null);
+  const isStartingRef = useRef(false);
+  const silentMsRef = useRef(0);
   const segmentsRef = useRef([]);
   const elapsedRef = useRef(0);
   const statusRef = useRef(RECORDING_STATES.IDLE);
@@ -74,6 +100,7 @@ export function RecordWorkspacePage() {
   const emittedChunkCountRef = useRef(0);
   const sttRestartCountRef = useRef(0);
   const isRestartingSttRef = useRef(false);
+  const latencySamplesRef = useRef([]);
 
   const browserSupport = checkBrowserSupport();
 
@@ -100,14 +127,39 @@ export function RecordWorkspacePage() {
     }
   }, [segments, title, audioSource, transcriptLanguage, outputLanguage, status]);
 
-  // Real elapsed timer that ticks only while actively recording
+  // Real elapsed timer + live audio level meter & silence detection while recording
   useEffect(() => {
-    if (status !== RECORDING_STATES.RECORDING) return undefined;
+    if (status !== RECORDING_STATES.RECORDING) {
+      setAudioLevel({ peak: 0, average: 0 });
+      silentMsRef.current = 0;
+      if (status !== RECORDING_STATES.PAUSED) setAudioWarning('');
+      return undefined;
+    }
     const timer = setInterval(() => {
       elapsedRef.current += 1;
       setElapsedSeconds(elapsedRef.current);
     }, 1000);
-    return () => clearInterval(timer);
+    const meterTimer = setInterval(() => {
+      const level = audioEngineRef.current?.getInputLevel?.();
+      if (level) {
+        setAudioLevel(level);
+        if (level.peak <= 4) {
+          silentMsRef.current += 120;
+          if (silentMsRef.current >= 4000) {
+            setAudioWarning(
+              'Selected audio source appears silent (0% signal). Verify your microphone is unmuted or tab audio is playing.'
+            );
+          }
+        } else {
+          silentMsRef.current = 0;
+          setAudioWarning((cur) => (cur?.includes('silent') ? '' : cur));
+        }
+      }
+    }, 120);
+    return () => {
+      clearInterval(timer);
+      clearInterval(meterTimer);
+    };
   }, [status]);
 
   // Warn user before accidentally closing tab while recording is active
@@ -135,6 +187,29 @@ export function RecordWorkspacePage() {
       }
     };
   }, []);
+
+  const recordLatencySample = (seg) => {
+    if (typeof seg?.clientSentAt !== 'number') return;
+    const e2eMs = Math.max(0, Date.now() - seg.clientSentAt);
+    const samples = latencySamplesRef.current;
+    samples.push(e2eMs);
+    if (samples.length > 200) samples.shift();
+    const sum = samples.reduce((acc, v) => acc + v, 0);
+    const avgMs = Math.round(sum / samples.length);
+    const minMs = Math.min(...samples);
+    const maxMs = Math.max(...samples);
+    if (e2eMs > 2000) {
+      console.warn(`[Latency] End-to-end lag ${e2eMs}ms exceeded 2000ms target (serverToStt: ${seg.serverToSttMs ?? 'n/a'}ms)`);
+    }
+    setLatencyStats({
+      lastMs: e2eMs,
+      avgMs,
+      minMs,
+      maxMs,
+      sampleCount: samples.length,
+      serverToSttMs: typeof seg.serverToSttMs === 'number' ? seg.serverToSttMs : null,
+    });
+  };
 
   const appendFinalSegment = (seg) => {
     if (!seg?.segmentId || !seg?.text || seenIdsRef.current.has(seg.segmentId)) return;
@@ -186,10 +261,12 @@ export function RecordWorkspacePage() {
           'start-session',
           {
             meetingId: meetingIdRef.current,
+            clientSessionId: clientSessionIdRef.current,
             title,
             audioSource,
             transcriptLanguage,
             outputLanguage,
+            template,
             timeOffsetSeconds: elapsedRef.current,
             mimeType: audioEngineRef.current?.mimeType || '',
           },
@@ -271,11 +348,12 @@ export function RecordWorkspacePage() {
     });
 
     socket.on('transcript-partial', (seg) => {
-      console.info('[Transcription] Interim event received:', seg?.text?.slice(0, 80));
+      recordLatencySample(seg);
       setInterimSegment(seg);
     });
 
     socket.on('transcript-final', (seg) => {
+      recordLatencySample(seg);
       console.info(
         `[Transcription] Final event received (${seg?.speaker} @ ${seg?.timestampLabel}):`,
         seg?.text?.slice(0, 80)
@@ -312,10 +390,16 @@ export function RecordWorkspacePage() {
   };
 
   const handleStartRecording = async (resumeFromRecovery = false) => {
+    if (isStartingRef.current || statusRef.current === RECORDING_STATES.RECORDING) {
+      return;
+    }
+    isStartingRef.current = true;
     setErrorBanner('');
+    setAudioWarning('');
     setSttState({ status: 'idle', message: '' });
 
     if (!browserSupport.supported) {
+      isStartingRef.current = false;
       setStatusSynced(RECORDING_STATES.ERROR);
       setErrorBanner(t('record.errUnsupportedBrowser'));
       return;
@@ -323,10 +407,14 @@ export function RecordWorkspacePage() {
 
     const token = localStorage.getItem('vinxa_token');
     if (!token) {
+      isStartingRef.current = false;
       navigate('/auth?mode=login');
       return;
     }
 
+    if (!clientSessionIdRef.current) {
+      clientSessionIdRef.current = `cs-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    }
     setStatusSynced(RECORDING_STATES.REQUESTING_PERMISSION);
 
     try {
@@ -349,6 +437,9 @@ export function RecordWorkspacePage() {
         setElapsedSeconds(0);
         setSegments([]);
         setInterimSegment(null);
+        setHighlightsSaved([]);
+        latencySamplesRef.current = [];
+        setLatencyStats({ lastMs: null, avgMs: null, minMs: null, maxMs: null, sampleCount: 0, serverToSttMs: null });
         seenIdsRef.current = new Set();
       } else if (recoveryCandidate) {
         meetingIdRef.current = recoveryCandidate.meetingId;
@@ -380,10 +471,12 @@ export function RecordWorkspacePage() {
             'start-session',
             {
               meetingId: meetingIdRef.current,
+              clientSessionId: clientSessionIdRef.current,
               title,
               audioSource,
               transcriptLanguage: activeTxLang,
               outputLanguage: activeOutLang,
+              template,
               timeOffsetSeconds: elapsedRef.current,
               mimeType: acquired.mimeType || '',
             },
@@ -425,7 +518,10 @@ export function RecordWorkspacePage() {
             statusRef.current === RECORDING_STATES.RECORDING ||
             statusRef.current === RECORDING_STATES.STOPPING;
           if (socketRef.current?.connected && canSend) {
-            socketRef.current.emit('audio-chunk', arrayBuffer);
+            socketRef.current.emit('audio-chunk', {
+              audio: arrayBuffer,
+              clientSentAt: Date.now(),
+            });
             emittedChunkCountRef.current += 1;
             if (
               emittedChunkCountRef.current === 1 ||
@@ -442,18 +538,33 @@ export function RecordWorkspacePage() {
           }
         },
         onExternalStop: (reason) => {
+          setAudioWarning(reason);
           setErrorBanner(`${reason} Finishing and saving your recording...`);
           handleStopRecording();
+        },
+        onTrackStateChange: ({ source, state }) => {
+          if (state === 'muted') {
+            setAudioWarning(
+              source === 'tab'
+                ? 'Shared browser tab audio is muted or inactive.'
+                : 'Microphone input is muted by your device or browser.'
+            );
+          } else if (state === 'unmuted') {
+            setAudioWarning('');
+          }
         },
         onError: (msg) => {
           setErrorBanner(msg);
         },
       });
+      isStartingRef.current = false;
     } catch (err) {
+      isStartingRef.current = false;
       await audioEngineRef.current?.releaseAll();
       cleanupSocket();
       setSocketState('disconnected');
       setStatusSynced(RECORDING_STATES.ERROR);
+      setErrorRecoverable(Boolean(meetingIdRef.current || segmentsRef.current.length > 0));
       setErrorBanner(err.message || 'Could not start recording.');
     }
   };
@@ -516,8 +627,19 @@ export function RecordWorkspacePage() {
           meetingId: meetingIdRef.current,
           title,
           outputLanguage,
+          template,
           durationSeconds: elapsedRef.current,
           recoveredTranscript: segmentsRef.current,
+          latencyMetrics:
+            latencySamplesRef.current.length > 0
+              ? {
+                  sampleCount: latencyStats.sampleCount,
+                  avgEndToEndMs: latencyStats.avgMs,
+                  minEndToEndMs: latencyStats.minMs,
+                  maxEndToEndMs: latencyStats.maxMs,
+                  lastMeasuredMs: latencyStats.lastMs,
+                }
+              : null,
         },
         (ack) => {
           if (!ack?.ok) {
@@ -573,6 +695,47 @@ export function RecordWorkspacePage() {
           }
         }
       );
+    }
+  };
+
+  const handleSaveHighlight = async (e) => {
+    e?.preventDefault();
+    if (!meetingIdRef.current) return;
+    setSavingHighlight(true);
+    const latestSeg = segmentsRef.current[segmentsRef.current.length - 1] || null;
+    const tsLabel = latestSeg?.timestampLabel || formatDuration(elapsedRef.current);
+    const payload = {
+      meetingId: meetingIdRef.current,
+      speaker: latestSeg?.speaker || 'Speaker 1',
+      text: latestSeg?.text || highlightNote.trim() || `Marked moment at ${tsLabel}`,
+      note: highlightNote.trim(),
+      segmentId: latestSeg?.segmentId || null,
+      startSeconds: latestSeg?.startSeconds ?? elapsedRef.current,
+      timestampLabel: tsLabel,
+      category: highlightCategory,
+    };
+
+    try {
+      let saved = null;
+      if (socketRef.current?.connected) {
+        const ack = await new Promise((resolve) =>
+          socketRef.current.emit('add-highlight', payload, resolve)
+        );
+        if (ack?.ok) saved = ack.highlight;
+      }
+      if (!saved) {
+        const { data } = await api.post(`/meetings/${meetingIdRef.current}/highlights`, payload);
+        saved = data.highlight;
+      }
+      if (saved) {
+        setHighlightsSaved((prev) => [...prev, saved]);
+      }
+      setHighlightNote('');
+      setHighlightOpen(false);
+    } catch (err) {
+      setErrorBanner(err.response?.data?.error || 'Could not save highlight moment.');
+    } finally {
+      setSavingHighlight(false);
     }
   };
 
@@ -688,7 +851,14 @@ export function RecordWorkspacePage() {
         <div className="p-4 rounded-xl bg-rose-500/10 border border-rose-500/30 flex items-start justify-between gap-3 text-sm text-rose-200">
           <div className="flex items-start gap-3 flex-1">
             <AlertTriangle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
-            <div className="flex-1">{errorBanner}</div>
+            <div className="flex-1 space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="px-2 py-0.5 rounded text-[10px] font-semibold uppercase tracking-wider bg-rose-500/20 border border-rose-500/30 text-rose-200">
+                  {errorRecoverable ? 'Recoverable Session' : 'Action Required'}
+                </span>
+              </div>
+              <p>{errorBanner}</p>
+            </div>
           </div>
           {status === RECORDING_STATES.ERROR && (
             <button
@@ -767,6 +937,14 @@ export function RecordWorkspacePage() {
               <>
                 <button
                   type="button"
+                  onClick={() => setHighlightOpen((prev) => !prev)}
+                  className="inline-flex items-center gap-2 px-3.5 py-2.5 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-200 border border-indigo-500/30 text-sm font-medium transition-colors cursor-pointer"
+                >
+                  <BookmarkPlus className="w-4 h-4" />
+                  Highlight Moment{highlightsSaved.length > 0 ? ` (${highlightsSaved.length})` : ''}
+                </button>
+                <button
+                  type="button"
                   onClick={handlePauseRecording}
                   className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 border border-amber-500/30 text-sm font-medium transition-colors cursor-pointer"
                 >
@@ -786,6 +964,14 @@ export function RecordWorkspacePage() {
 
             {status === RECORDING_STATES.PAUSED && (
               <>
+                <button
+                  type="button"
+                  onClick={() => setHighlightOpen((prev) => !prev)}
+                  className="inline-flex items-center gap-2 px-3.5 py-2.5 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-200 border border-indigo-500/30 text-sm font-medium transition-colors cursor-pointer"
+                >
+                  <BookmarkPlus className="w-4 h-4" />
+                  Highlight Moment{highlightsSaved.length > 0 ? ` (${highlightsSaved.length})` : ''}
+                </button>
                 <button
                   type="button"
                   onClick={handleResumeRecording}
@@ -816,8 +1002,53 @@ export function RecordWorkspacePage() {
           </div>
         </div>
 
-        {/* Language Configuration Row */}
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
+        {/* Live Highlight Moment Capture Form */}
+        {highlightOpen && (status === RECORDING_STATES.RECORDING || status === RECORDING_STATES.PAUSED) && (
+          <form
+            onSubmit={handleSaveHighlight}
+            className="p-3.5 rounded-xl bg-indigo-500/[0.08] border border-indigo-500/30 flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5"
+          >
+            <span className="font-mono text-xs px-2 py-1 rounded bg-[#090d16] text-indigo-300 border border-white/[0.08] shrink-0 self-start sm:self-center">
+              @{formatDuration(elapsedSeconds)}
+            </span>
+            <select
+              value={highlightCategory}
+              onChange={(e) => setHighlightCategory(e.target.value)}
+              className="px-2.5 py-2 rounded-lg bg-[#090d16] border border-white/[0.1] text-xs text-slate-200"
+            >
+              <option value="key_point">Key Point</option>
+              <option value="decision">Decision</option>
+              <option value="action">Action</option>
+              <option value="question">Question</option>
+            </select>
+            <input
+              type="text"
+              value={highlightNote}
+              onChange={(e) => setHighlightNote(e.target.value)}
+              placeholder="Optional note for this moment (or leave blank to bookmark current speech)..."
+              className="flex-1 px-3 py-2 rounded-lg bg-[#090d16] border border-white/[0.1] text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500/60"
+            />
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="submit"
+                disabled={savingHighlight}
+                className="px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium cursor-pointer disabled:opacity-60"
+              >
+                {savingHighlight ? 'Saving...' : 'Save Highlight'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setHighlightOpen(false)}
+                className="px-2.5 py-2 rounded-lg text-xs text-slate-400 hover:text-white"
+              >
+                Cancel
+              </button>
+            </div>
+          </form>
+        )}
+
+        {/* Language & Template Configuration Row */}
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4 pt-1">
           <div>
             <div className="flex items-center justify-between gap-2 mb-1.5">
               <label
@@ -881,6 +1112,29 @@ export function RecordWorkspacePage() {
               ))}
             </select>
           </div>
+
+          <div>
+            <label
+              htmlFor="meeting-template"
+              className="flex items-center gap-1.5 text-xs font-medium text-slate-400 mb-1.5"
+            >
+              <LayoutTemplate className="w-3.5 h-3.5 text-emerald-400" />
+              Meeting Template
+            </label>
+            <select
+              id="meeting-template"
+              value={template}
+              onChange={(e) => setTemplate(e.target.value)}
+              disabled={status === RECORDING_STATES.PROCESSING || status === RECORDING_STATES.STOPPING}
+              className="w-full px-3.5 py-2.5 rounded-lg bg-[#090d16] border border-white/[0.1] text-sm text-white focus:outline-none focus:border-indigo-500/60 disabled:opacity-60"
+            >
+              {MEETING_TEMPLATES.map((tpl) => (
+                <option key={tpl.id} value={tpl.id}>
+                  {tpl.label}
+                </option>
+              ))}
+            </select>
+          </div>
         </div>
 
         {selectedTxLangMeta?.note && (
@@ -897,13 +1151,79 @@ export function RecordWorkspacePage() {
           disabled={isSessionActive || status === RECORDING_STATES.PROCESSING}
         />
 
-        {/* Real-time Audio Waveform + Connection Telemetry */}
+        {/* Real-time Audio Waveform + Input Level + Latency Telemetry */}
         <div className="space-y-2.5">
           <WaveformVisualizer
             audioEngine={audioEngineRef.current}
             isRecording={status === RECORDING_STATES.RECORDING}
             isPaused={status === RECORDING_STATES.PAUSED}
           />
+
+          <div className="flex flex-wrap items-center justify-between gap-3 px-3 py-2 rounded-xl bg-[#090d16] border border-white/[0.06] text-xs">
+            <div className="flex items-center gap-2.5 min-w-[200px] flex-1 max-w-xs">
+              <Volume2 className={`w-3.5 h-3.5 shrink-0 ${audioLevel.peak > 12 ? 'text-emerald-400' : 'text-slate-500'}`} />
+              <span className="text-slate-400 shrink-0">Input Level</span>
+              <div className="flex-1 h-2 rounded-full bg-white/[0.06] overflow-hidden">
+                <div
+                  className={`h-full rounded-full transition-all duration-100 ${
+                    audioLevel.peak > 180
+                      ? 'bg-amber-400'
+                      : audioLevel.peak > 12
+                        ? 'bg-emerald-400'
+                        : 'bg-slate-600'
+                  }`}
+                  style={{ width: `${Math.min(100, Math.round((audioLevel.peak / 255) * 100))}%` }}
+                />
+              </div>
+              <span className="font-mono text-[11px] text-slate-400 w-9 text-right">
+                {Math.round((audioLevel.peak / 255) * 100)}%
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3">
+              {latencyStats.lastMs !== null ? (
+                <span
+                  className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md font-mono text-[11px] border ${
+                    latencyStats.lastMs <= 2000 && latencyStats.avgMs <= 2000
+                      ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/25'
+                      : 'bg-amber-500/15 text-amber-200 border-amber-500/30'
+                  }`}
+                >
+                  <Activity className="w-3 h-3" />
+                  Lag: {latencyStats.lastMs}ms (avg {latencyStats.avgMs}ms
+                  {typeof latencyStats.serverToSttMs === 'number'
+                    ? `, STT ${latencyStats.serverToSttMs}ms`
+                    : ''}
+                  {latencyStats.lastMs > 2000 || latencyStats.avgMs > 2000
+                    ? ' — >2000ms threshold exceeded'
+                    : ''}
+                  )
+                </span>
+              ) : (
+                <span className="text-[11px] text-slate-500 font-mono">
+                  Latency: awaiting speech...
+                </span>
+              )}
+            </div>
+          </div>
+
+          {audioWarning && status === RECORDING_STATES.RECORDING && (
+            <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 flex items-center gap-2.5 text-xs text-amber-200">
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+              <span>{audioWarning}</span>
+            </div>
+          )}
+
+          {latencyStats.lastMs !== null &&
+            (latencyStats.lastMs > 2000 || latencyStats.avgMs > 2000) &&
+            status === RECORDING_STATES.RECORDING && (
+              <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 flex items-center gap-2.5 text-xs text-amber-200">
+                <Activity className="w-4 h-4 text-amber-400 shrink-0" />
+                <span>
+                  High transcription lag detected ({latencyStats.lastMs}ms latest, {latencyStats.avgMs}ms avg &gt; 2000ms target). Check network stability or microphone buffer.
+                </span>
+              </div>
+            )}
 
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
             <div className="flex flex-wrap items-center gap-4">

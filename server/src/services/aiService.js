@@ -1,7 +1,8 @@
 import { GoogleGenAI } from '@google/genai';
 import OpenAI from 'openai';
 import { env, getProviderReadiness } from '../config/env.js';
-import { resolveAiOutputInstruction } from '../config/languages.js';
+import { resolveAiOutputInstruction, resolveDeepgramLanguageConfig } from '../config/languages.js';
+import { getMeetingTemplateConfig } from '../config/templates.js';
 
 const MAX_TRANSCRIPT_CHARS = 120000;
 const AI_REQUEST_TIMEOUT_MS = 25000;
@@ -10,7 +11,9 @@ export function deduplicateTranscriptSegments(transcriptSegments = []) {
   if (!Array.isArray(transcriptSegments)) return [];
   const seen = new Set();
   const deduped = [];
-  for (const seg of transcriptSegments) {
+  for (let i = 0; i < transcriptSegments.length; i += 1) {
+    const raw = transcriptSegments[i];
+    const seg = raw && typeof raw.toObject === 'function' ? raw.toObject() : raw;
     const text = typeof seg?.text === 'string' ? seg.text.trim() : '';
     if (!text) continue;
     const speaker = seg?.speaker && String(seg.speaker).trim() ? String(seg.speaker).trim() : 'Speaker 1';
@@ -18,11 +21,13 @@ export function deduplicateTranscriptSegments(transcriptSegments = []) {
       seg?.timestampLabel && String(seg.timestampLabel).trim()
         ? String(seg.timestampLabel).trim()
         : '';
+    const segmentId = seg?.segmentId ? String(seg.segmentId) : `seg-${i}-${speaker}-${timestamp || '00:00:00'}`;
     const key = seg?.segmentId ? String(seg.segmentId) : `${speaker}|${timestamp}|${text}`;
     if (seen.has(key)) continue;
     seen.add(key);
     deduped.push({
       ...seg,
+      segmentId,
       speaker,
       timestampLabel: timestamp || '00:00:00',
       text,
@@ -51,27 +56,29 @@ export function buildFormattedTranscript(transcriptSegments = []) {
 export function buildMeetingExtractionPrompt(
   title,
   formattedTranscript,
-  { transcriptLanguage = 'en', outputLanguage = 'same' } = {}
+  { transcriptLanguage = 'en', outputLanguage = 'same', template = 'general' } = {}
 ) {
   const { instruction: outputLangInstruction } = resolveAiOutputInstruction(
     outputLanguage,
     transcriptLanguage
   );
+  const templateCfg = getMeetingTemplateConfig(template);
 
   return `You are Vinxa's AI Meeting Intelligence engine. Analyze the following meeting transcript strictly and produce structured meeting notes.
 
 CRITICAL GROUNDING & LANGUAGE RULES:
 1. Only include facts, decisions, action items, deadlines, and participants explicitly supported by the transcript.
-2. NEVER invent decisions, speakers, task owners, or deadlines that are absent from the transcript.
+2. NEVER invent decisions, speakers, task owners, priorities, or deadlines that are absent from the transcript.
 3. If an action item's owner is unclear or not mentioned, set "assignee" to "Unassigned" (or null).
 4. If a deadline is not mentioned, set "deadline" to "Unspecified" (or null).
 5. If no decisions were made, return an empty array for "decisions".
 6. If no deadlines were stated, return an empty array for "deadlines".
-7. Write ALL generated values ("summary", "keyPoints", "decisions", "actionItems[].task", "deadlines[].item", "highlights[].text") in ${outputLangInstruction}. Keep JSON keys in English exactly as shown below.
+7. Write ALL generated values ("summary", "keyPoints", "decisions", "actionItems[].task", "actionItems[].description", "deadlines[].item", "highlights[].text") in ${outputLangInstruction}. Keep JSON keys in English exactly as shown below.
 8. If the transcript is in a different language from ${outputLangInstruction}, translate the extracted notes accurately into ${outputLangInstruction} while preserving the original meaning, person names, technical terms, and product names.
 9. Return ONLY raw valid JSON with NO markdown code fences or commentary.
 
 Meeting Title: ${title || 'Untitled Meeting'}
+Meeting Template: ${templateCfg.label} (${templateCfg.promptHint})
 Transcript Language Setting: ${transcriptLanguage}
 Required Output Language: ${outputLangInstruction}
 
@@ -85,10 +92,13 @@ Return ONLY valid JSON matching this exact structure:
   "decisions": ["Explicit decision made"],
   "actionItems": [
     {
-      "task": "Actionable task description",
+      "task": "Short actionable task title",
+      "description": "Optional brief context from the transcript or empty string",
       "assignee": "Person name or Speaker label or Unassigned",
       "deadline": "Mentioned deadline or Unspecified",
-      "status": "pending"
+      "priority": "medium",
+      "status": "pending",
+      "sourceTimestamp": "00:00:00 or null"
     }
   ],
   "deadlines": [
@@ -108,6 +118,7 @@ Return ONLY valid JSON matching this exact structure:
     }
   ]
 }
+For "actionItems[].priority", use only "low", "medium", or "high".
 For "highlights.category", use only one of: "decision", "action", "key_point", "question".`;
 }
 
@@ -145,9 +156,14 @@ export function normalizeExtractedNotes(parsed, transcriptSegments = []) {
           .filter((a) => a && typeof (a.task || a.item) === 'string' && (a.task || a.item).trim())
           .map((a) => ({
             task: String(a.task || a.item).trim(),
+            description: cleanOptionalLabel(a.description, ''),
             assignee: cleanOptionalLabel(a.assignee, 'Unassigned'),
             deadline: cleanOptionalLabel(a.deadline, 'Unspecified'),
+            priority: ['low', 'medium', 'high'].includes(String(a.priority || '').toLowerCase())
+              ? String(a.priority).toLowerCase()
+              : 'medium',
             status: ['pending', 'in_progress', 'completed'].includes(a.status) ? a.status : 'pending',
+            sourceTimestamp: cleanOptionalLabel(a.sourceTimestamp || a.timestampLabel, null),
           }))
       : [],
     deadlines: Array.isArray(parsed?.deadlines)
@@ -338,7 +354,7 @@ async function callConfiguredModel(prompt) {
 export async function generateMeetingNotes(
   transcriptSegments = [],
   meetingTitle = 'Untitled Meeting',
-  { transcriptLanguage = 'en', outputLanguage = 'same' } = {}
+  { transcriptLanguage = 'en', outputLanguage = 'same', template = 'general' } = {}
 ) {
   const cleanSegments = deduplicateTranscriptSegments(transcriptSegments);
   const uniqueSpeakers = [...new Set(cleanSegments.map((s) => s.speaker).filter(Boolean))];
@@ -363,6 +379,7 @@ export async function generateMeetingNotes(
   const prompt = buildMeetingExtractionPrompt(meetingTitle, formattedTranscript, {
     transcriptLanguage,
     outputLanguage,
+    template,
   });
 
   try {
@@ -395,16 +412,128 @@ export async function generateMeetingNotes(
   }
 }
 
+const SEARCH_STOP_WORDS = new Set([
+  'what',
+  'when',
+  'where',
+  'which',
+  'who',
+  'whom',
+  'whose',
+  'why',
+  'how',
+  'did',
+  'does',
+  'do',
+  'was',
+  'were',
+  'are',
+  'is',
+  'the',
+  'and',
+  'for',
+  'with',
+  'from',
+  'about',
+  'our',
+  'we',
+  'you',
+  'they',
+  'that',
+  'this',
+  'still',
+  'have',
+  'has',
+  'had',
+  'any',
+  'all',
+]);
+
+function extractSearchTerms(query) {
+  const cleaned = String(query || '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length > 1 && !SEARCH_STOP_WORDS.has(t));
+  if (cleaned.length > 0) return [...new Set(cleaned)];
+  return String(query || '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .split(/\s+/)
+    .filter((t) => t.length > 1);
+}
+
+/**
+ * Translates transcript segments separately without ever altering the original transcript.
+ */
+export async function translateTranscriptSegments(transcriptSegments = [], targetLanguage = 'en') {
+  const cleanSegments = deduplicateTranscriptSegments(transcriptSegments);
+  const targetMeta = resolveDeepgramLanguageConfig(targetLanguage);
+  const targetLabel = targetMeta?.label || 'English';
+
+  if (cleanSegments.length === 0) {
+    return {
+      targetLanguage: targetMeta?.code || targetLanguage,
+      targetLabel,
+      translatedAt: new Date(),
+      providerUsed: 'none',
+      segments: [],
+    };
+  }
+
+  const bounded = cleanSegments.slice(0, 120);
+  const payload = bounded.map((s) => ({
+    segmentId: s.segmentId,
+    text: s.text,
+  }));
+
+  const prompt = `Translate each transcript segment accurately into ${targetLabel} (${targetMeta?.code || targetLanguage}).
+Preserve technical terms, product names, and personal names cleanly. Keep every segmentId unchanged.
+Return ONLY valid JSON:
+{
+  "translations": [
+    { "segmentId": "id", "translatedText": "translated line in ${targetLabel}" }
+  ]
+}
+
+Segments:
+${JSON.stringify(payload)}`;
+
+  const { text, providerUsed } = await callConfiguredModel(prompt);
+  const parsed = parseJsonResponse(text);
+  const byId = new Map(
+    (Array.isArray(parsed?.translations) ? parsed.translations : []).map((row) => [
+      String(row?.segmentId || ''),
+      String(row?.translatedText || '').trim(),
+    ])
+  );
+
+  return {
+    targetLanguage: targetMeta?.code || targetLanguage,
+    targetLabel,
+    translatedAt: new Date(),
+    providerUsed,
+    segments: bounded.map((s, idx) => {
+      const segId = String(s.segmentId || `seg-${idx}`);
+      return {
+        segmentId: segId,
+        speaker: s.speaker,
+        timestampLabel: s.timestampLabel,
+        originalText: s.text,
+        translatedText: byId.get(segId) || s.text,
+      };
+    }),
+  };
+}
+
 export async function searchMeetingsWithAI(query, meetings = []) {
   const cleanQuery = String(query || '').trim();
   if (!cleanQuery) {
-    return { answer: '', matches: [] };
+    return { answer: '', matches: [], citations: [] };
   }
 
-  const terms = cleanQuery
-    .toLowerCase()
-    .split(/\s+/)
-    .filter((t) => t.length > 1);
+  const terms = extractSearchTerms(cleanQuery);
 
   const scored = meetings
     .map((m) => {
@@ -413,7 +542,12 @@ export async function searchMeetingsWithAI(query, meetings = []) {
         m.notes?.summary || '',
         ...(m.notes?.decisions || []),
         ...(m.notes?.keyPoints || []),
-        ...(m.notes?.actionItems || []).map((a) => `${a.task} ${a.assignee} ${a.deadline}`),
+        ...(m.notes?.participants || []),
+        ...(m.notes?.highlights || []).map((h) => `${h.text} ${h.note || ''}`),
+        ...(m.notes?.deadlines || []).map((d) => `${d.item} ${d.date} ${d.owner}`),
+        ...(m.notes?.actionItems || []).map(
+          (a) => `${a.task} ${a.description || ''} ${a.assignee} ${a.deadline} ${a.status}`
+        ),
         ...(m.transcript || []).map((t) => `${t.speaker}: ${t.text}`),
       ]
         .join('\n')
@@ -426,13 +560,15 @@ export async function searchMeetingsWithAI(query, meetings = []) {
 
       const matchingSegments = (m.transcript || [])
         .filter((seg) => terms.some((term) => seg.text.toLowerCase().includes(term)))
-        .slice(0, 3);
+        .slice(0, 5);
+
+      if (matchingSegments.length > 0) score += 1;
 
       return { meeting: m, score, matchingSegments };
     })
     .filter((item) => item.score > 0 || meetings.length <= 5)
     .sort((a, b) => b.score - a.score)
-    .slice(0, 6);
+    .slice(0, 8);
 
   const matches = scored.map(({ meeting, matchingSegments }) => ({
     meetingId: String(meeting._id),
@@ -443,34 +579,54 @@ export async function searchMeetingsWithAI(query, meetings = []) {
     matchingSegments,
   }));
 
+  const citations = scored.flatMap(({ meeting, matchingSegments }) =>
+    matchingSegments.map((seg) => ({
+      meetingId: String(meeting._id),
+      title: meeting.title,
+      startedAt: meeting.startedAt,
+      segmentId: seg.segmentId || null,
+      timestampLabel: seg.timestampLabel || '00:00:00',
+      speaker: seg.speaker || 'Speaker 1',
+      excerpt: seg.text,
+    }))
+  );
+
   const { aiProvider } = getProviderReadiness();
   if (!aiProvider || scored.length === 0) {
     return {
       answer:
         scored.length > 0
           ? `Found ${matches.length} meeting(s) matching "${cleanQuery}".`
-          : `No meetings matched "${cleanQuery}".`,
+          : `No supporting evidence found in your recorded meetings for "${cleanQuery}".`,
       matches,
+      citations,
       providerUsed: 'keyword',
     };
   }
 
   const contextBlock = scored
-    .map(({ meeting }) => {
-      const transcriptPreview = (meeting.transcript || [])
-        .slice(0, 40)
-        .map((s) => `[${s.timestampLabel}] ${s.speaker}: ${s.text}`)
-        .join('\n');
+    .map(({ meeting, matchingSegments }) => {
+      const segmentPool =
+        matchingSegments.length > 0 ? matchingSegments : (meeting.transcript || []).slice(0, 50);
+      const allLines = (meeting.transcript || [])
+        .slice(0, 60)
+        .map((s) => `[${s.timestampLabel}] ${s.speaker}: ${s.text}`);
+      for (const hit of segmentPool) {
+        const line = `[${hit.timestampLabel}] ${hit.speaker}: ${hit.text}`;
+        if (!allLines.includes(line)) allLines.push(line);
+      }
       return `=== Meeting: "${meeting.title}" (${new Date(meeting.startedAt).toISOString().slice(0, 10)}) ===
 Summary: ${meeting.notes?.summary || 'N/A'}
+Participants: ${(meeting.notes?.participants || []).join(', ') || 'Unspecified'}
 Decisions: ${(meeting.notes?.decisions || []).join('; ') || 'None'}
-Action Items: ${(meeting.notes?.actionItems || []).map((a) => `${a.task} (Owner: ${a.assignee}, Due: ${a.deadline})`).join('; ') || 'None'}
+Deadlines: ${(meeting.notes?.deadlines || []).map((d) => `${d.item} (${d.date}, Owner: ${d.owner})`).join('; ') || 'None'}
+Action Items: ${(meeting.notes?.actionItems || []).map((a) => `${a.task} (Owner: ${a.assignee}, Due: ${a.deadline}, Priority: ${a.priority || 'medium'}, Status: ${a.status})`).join('; ') || 'None'}
 Transcript Excerpt:
-${transcriptPreview}`;
+${allLines.join('\n')}`;
     })
     .join('\n\n');
 
-  const prompt = `Answer the user's question using ONLY the provided meeting records. Cite the specific meeting title(s) and speaker(s). If the answer is not present in the meetings, state that clearly.
+  const prompt = `Answer the user's question using ONLY the provided meeting records. Cite specific meeting titles, dates, speakers, and timestamps ([HH:MM:SS]). If supporting evidence is NOT present in these meetings, explicitly say "No supporting evidence was found in your meetings." and never fabricate historical decisions.
 
 Question: ${cleanQuery}
 
@@ -479,7 +635,7 @@ ${contextBlock}
 
 Return valid JSON:
 {
-  "answer": "Clear, concise, grounded answer citing meeting titles."
+  "answer": "Clear, concise, grounded answer citing meeting titles, dates, and timestamps."
 }`;
 
   try {
@@ -488,12 +644,14 @@ Return valid JSON:
     return {
       answer: parsed?.answer || `Found ${matches.length} relevant meeting(s).`,
       matches,
+      citations,
       providerUsed,
     };
   } catch {
     return {
       answer: `Found ${matches.length} meeting(s) matching "${cleanQuery}".`,
       matches,
+      citations,
       providerUsed: 'keyword-fallback',
     };
   }

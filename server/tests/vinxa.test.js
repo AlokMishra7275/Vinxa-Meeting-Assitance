@@ -27,6 +27,11 @@ import {
 import { serializePublicMeeting } from '../src/routes/shareRoutes.js';
 import { signAuthToken, verifyAuthToken } from '../src/middleware/auth.js';
 import { createApp } from '../src/index.js';
+import { encryptSecret, decryptSecret } from '../src/utils/cryptoSecrets.js';
+import { buildWebhookRequest, dispatchActionItemWebhook, testWebhookConnection } from '../src/services/webhookService.js';
+import { serializeWebhookConfig } from '../src/routes/webhookRoutes.js';
+import { normalizeMeetingTemplate } from '../src/config/templates.js';
+import { Meeting } from '../src/models/Meeting.js';
 
 test('sttService formats timestamps and extracts dominant diarized speaker', () => {
   assert.equal(formatTimestamp(0), '00:00:00');
@@ -207,12 +212,12 @@ test('aiService strictly normalizes unassigned/unspecified fields without fabric
   assert.match(formatted, /\[00:00:04\] Speaker 1: We need to complete the login page/);
 
   const prompt = buildMeetingExtractionPrompt('Auth Sync', formatted);
-  assert.match(prompt, /NEVER invent decisions, speakers, task owners, or deadlines/i);
+  assert.match(prompt, /NEVER invent decisions, speakers, task owners, priorities, or deadlines/i);
 
   const normalized = normalizeExtractedNotes(
     {
       summary: 'Team discussed login page and auth API.',
-      actionItems: [{ task: 'Complete login page' }],
+      actionItems: [{ task: 'Complete login page', priority: 'HIGH', sourceTimestamp: '00:00:04' }],
       deadlines: [{ item: 'Login page' }],
     },
     segments
@@ -220,6 +225,8 @@ test('aiService strictly normalizes unassigned/unspecified fields without fabric
 
   assert.equal(normalized.actionItems[0].assignee, 'Unassigned');
   assert.equal(normalized.actionItems[0].deadline, 'Unspecified');
+  assert.equal(normalized.actionItems[0].priority, 'high');
+  assert.equal(normalized.actionItems[0].sourceTimestamp, '00:00:04');
   assert.equal(normalized.actionItems[0].status, 'pending');
   assert.equal(normalized.deadlines[0].date, 'Unspecified');
   assert.deepEqual(normalized.participants, ['Speaker 1', 'Speaker 2']);
@@ -264,24 +271,26 @@ test('searchMeetingsWithAI matches keyword queries across transcripts', async ()
   const meetings = [
     {
       _id: '507f1f77bcf86cd799439011',
-      title: 'Auth Sprint Planning',
+      title: 'Auth & Pricing Review',
       startedAt: new Date('2026-11-28T10:00:00Z'),
       durationSeconds: 600,
-      notes: { summary: 'Planned login and JWT authentication API.', decisions: [], actionItems: [] },
+      notes: { summary: 'Planned login and pricing tier updates.', decisions: ['Keep pricing at $29/mo'], actionItems: [] },
       transcript: [
-        { speaker: 'Speaker 1', text: 'Complete the login page by Friday.', timestampLabel: '00:00:04' },
+        { segmentId: 'seg-1', speaker: 'Speaker 1', text: 'Complete the login page by Friday.', timestampLabel: '00:00:04' },
+        { segmentId: 'seg-2', speaker: 'Speaker 2', text: 'We finalized annual pricing discounts.', timestampLabel: '00:00:12' },
       ],
     },
   ];
 
-  const res = await searchMeetingsWithAI('login page', meetings);
+  const res = await searchMeetingsWithAI('What did we decide about pricing?', meetings);
   assert.equal(res.matches.length, 1);
-  assert.equal(res.matches[0].title, 'Auth Sprint Planning');
-  assert.equal(res.matches[0].matchingSegments.length, 1);
+  assert.equal(res.matches[0].title, 'Auth & Pricing Review');
+  assert.equal(res.citations.length, 1);
+  assert.equal(res.citations[0].timestampLabel, '00:00:12');
 });
 
-test('serializePublicMeeting strips private database identifiers and share tokens', () => {
-  const serialized = serializePublicMeeting({
+test('serializePublicMeeting strips private database identifiers, tokens, and honors visibility toggles', () => {
+  const baseMeeting = {
     _id: 'secret-db-id',
     ownerId: 'secret-owner-id',
     title: 'Design Sync',
@@ -289,16 +298,159 @@ test('serializePublicMeeting strips private database identifiers and share token
     durationSeconds: 180,
     speakerCount: 2,
     audioSource: 'microphone',
-    share: { enabled: true, token: 'secret-token-should-not-echo' },
-    notes: { summary: 'Reviewed Figma tokens.', keyPoints: [], decisions: [], actionItems: [], deadlines: [], participants: ['Speaker 1'] },
+    share: { enabled: true, token: 'secret-token-should-not-echo', includeTranscript: true, includeHighlights: true },
+    notes: {
+      summary: 'Reviewed Figma tokens.',
+      keyPoints: [],
+      decisions: [],
+      actionItems: [],
+      deadlines: [],
+      participants: ['Speaker 1'],
+      highlights: [{ speaker: 'Speaker 1', text: 'Confirmed token naming', timestampLabel: '00:00:01', category: 'decision' }],
+    },
     transcript: [{ segmentId: '1', speaker: 'Speaker 1', text: 'Hello', timestampLabel: '00:00:01' }],
-  });
+  };
 
+  const serialized = serializePublicMeeting({
+    ...baseMeeting,
+    share: { ...baseMeeting.share, includeParticipants: true, includeDeadlines: true },
+  });
   assert.equal(serialized._id, undefined);
   assert.equal(serialized.ownerId, undefined);
   assert.equal(serialized.share, undefined);
   assert.equal(serialized.title, 'Design Sync');
+  assert.equal(serialized.transcript.length, 1);
   assert.equal(serialized.transcript[0].segmentId, undefined);
+  assert.equal(serialized.notes.highlights.length, 1);
+  assert.equal(serialized.notes.participants.length, 1);
+
+  const lockedDown = serializePublicMeeting({
+    ...baseMeeting,
+    share: {
+      enabled: true,
+      token: 'secret',
+      includeSummary: false,
+      includeKeyPoints: false,
+      includeDecisions: false,
+      includeActionItems: false,
+      includeDeadlines: false,
+      includeParticipants: false,
+      includeHighlights: false,
+      includeTranscript: false,
+    },
+  });
+  assert.equal('transcript' in lockedDown, false);
+  assert.equal('speakerCount' in lockedDown, false);
+  assert.equal('summary' in lockedDown.notes, false);
+  assert.equal('keyPoints' in lockedDown.notes, false);
+  assert.equal('decisions' in lockedDown.notes, false);
+  assert.equal('actionItems' in lockedDown.notes, false);
+  assert.equal('deadlines' in lockedDown.notes, false);
+  assert.equal('participants' in lockedDown.notes, false);
+  assert.equal('highlights' in lockedDown.notes, false);
+});
+
+test('webhook secret encryption, adapter formatting, and live HTTP webhook dispatch work securely', async () => {
+  assert.equal(normalizeMeetingTemplate('daily_standup'), 'daily_standup');
+  assert.equal(normalizeMeetingTemplate('invalid'), 'general');
+
+  const legacyMeetingDoc = new Meeting({
+    ownerId: '507f1f77bcf86cd799439011',
+    title: 'Legacy Meeting Without Template',
+  });
+  assert.equal(legacyMeetingDoc.template, 'general');
+
+  const secret = 'tok_super_secret_987654';
+  const encrypted = encryptSecret(secret);
+  assert.notEqual(encrypted, secret);
+  assert.equal(encrypted.includes(secret), false);
+  assert.equal(decryptSecret(encrypted), secret);
+
+  const serializedHook = serializeWebhookConfig({
+    _id: 'hook-1',
+    name: 'Jira Cloud',
+    type: 'jira',
+    url: 'https://example.atlassian.net/rest/api/3/issue',
+    authScheme: 'basic',
+    encryptedSecret: encrypted,
+    emailOrUser: 'lead@vinxa.ai',
+    projectKey: 'ENG',
+    issueType: 'Task',
+  });
+  assert.equal(serializedHook.hasSecret, true);
+  assert.equal(serializedHook.encryptedSecret, undefined);
+
+  const jiraReq = buildWebhookRequest({
+    integration: {
+      type: 'jira',
+      url: 'https://example.atlassian.net/rest/api/3/issue',
+      authScheme: 'basic',
+      emailOrUser: 'lead@vinxa.ai',
+      encryptedSecret: encrypted,
+      projectKey: 'ENG',
+      issueType: 'Task',
+    },
+    actionItem: { task: 'Ship OAuth callback', assignee: 'Alok', deadline: 'Friday', priority: 'high' },
+    meeting: { _id: 'm1', title: 'Sprint Review' },
+    idempotencyKey: 'idem-jira-1',
+  });
+  assert.match(jiraReq.headers.Authorization, /^Basic /);
+  const jiraBody = JSON.parse(jiraReq.body);
+  assert.equal(jiraBody.fields.project.key, 'ENG');
+  assert.equal(jiraBody.fields.summary, 'Ship OAuth callback');
+
+  const adoReq = buildWebhookRequest({
+    integration: {
+      type: 'azure_devops',
+      url: 'https://dev.azure.com/org/proj/_apis/wit/workitems/$Task?api-version=7.0',
+      authScheme: 'basic',
+      encryptedSecret: encrypted,
+    },
+    actionItem: { task: 'Configure CI', priority: 'medium' },
+    meeting: { _id: 'm1', title: 'DevOps Sync' },
+    idempotencyKey: 'idem-ado-1',
+  });
+  assert.equal(adoReq.headers['Content-Type'], 'application/json-patch+json');
+  assert.equal(JSON.parse(adoReq.body)[0].path, '/fields/System.Title');
+
+  // Spin up real loopback webhook receiver server and test dispatch + test connection
+  const receivedPayloads = [];
+  const hookServer = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => (body += c.toString()));
+    req.on('end', () => {
+      receivedPayloads.push({ headers: req.headers, body: body ? JSON.parse(body) : null });
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ id: 'EXT-42', key: 'VINXA-42' }));
+    });
+  });
+  await new Promise((r) => hookServer.listen(0, '127.0.0.1', r));
+  try {
+    const { port } = hookServer.address();
+    const hookConfig = {
+      _id: 'hook-live',
+      type: 'generic',
+      url: `http://127.0.0.1:${port}/webhook`,
+      authScheme: 'bearer',
+      encryptedSecret: encrypted,
+    };
+    const testOutcome = await testWebhookConnection(hookConfig);
+    assert.equal(testOutcome.ok, true);
+
+    const dispatchOutcome = await dispatchActionItemWebhook({
+      integration: hookConfig,
+      actionItem: { _id: 'ai-1', task: 'Deploy v2', assignee: 'Riya', deadline: 'Monday', priority: 'high', status: 'pending' },
+      meeting: { _id: 'mtg-1', title: 'Release Planning' },
+      idempotencyKey: 'idem-live-1',
+    });
+    assert.equal(dispatchOutcome.ok, true);
+    assert.equal(dispatchOutcome.externalId, 'VINXA-42');
+    assert.equal(receivedPayloads.length, 2);
+    assert.equal(receivedPayloads[1].headers.authorization, `Bearer ${secret}`);
+    assert.equal(receivedPayloads[1].body.actionItem.title, 'Deploy v2');
+  } finally {
+    await new Promise((r) => hookServer.close(r));
+  }
 });
 
 test('JWT signing/verification and Express health & auth guard', async () => {

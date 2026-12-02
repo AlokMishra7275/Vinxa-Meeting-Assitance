@@ -69,6 +69,7 @@ export class VinxaAudioEngine {
     this.mimeType = getSupportedMimeType();
     this.onChunk = null;
     this.onExternalStop = null;
+    this.onTrackStateChange = null;
     this.onError = null;
     this.isActive = false;
     this.chunkCount = 0;
@@ -161,6 +162,12 @@ export class VinxaAudioEngine {
             this.onExternalStop?.('Browser tab sharing was stopped.');
           }
         });
+        at.addEventListener('mute', () => {
+          if (this.isActive) this.onTrackStateChange?.({ source: 'tab', state: 'muted' });
+        });
+        at.addEventListener('unmute', () => {
+          if (this.isActive) this.onTrackStateChange?.({ source: 'tab', state: 'unmuted' });
+        });
       }
     }
 
@@ -170,6 +177,12 @@ export class VinxaAudioEngine {
           if (this.isActive) {
             this.onExternalStop?.('Microphone input was disconnected.');
           }
+        });
+        at.addEventListener('mute', () => {
+          if (this.isActive) this.onTrackStateChange?.({ source: 'microphone', state: 'muted' });
+        });
+        at.addEventListener('unmute', () => {
+          if (this.isActive) this.onTrackStateChange?.({ source: 'microphone', state: 'unmuted' });
         });
       }
     }
@@ -234,13 +247,14 @@ export class VinxaAudioEngine {
     };
   }
 
-  startRecorder({ onChunk, onExternalStop, onError, timesliceMs = 250 }) {
+  startRecorder({ onChunk, onExternalStop, onTrackStateChange, onError, timesliceMs = 250 }) {
     if (!this.mixedStream) {
       throw new Error('No active audio stream. Acquire audio source before recording.');
     }
 
     this.onChunk = onChunk;
     this.onExternalStop = onExternalStop;
+    this.onTrackStateChange = onTrackStateChange;
     this.onError = onError;
     this.isActive = true;
 

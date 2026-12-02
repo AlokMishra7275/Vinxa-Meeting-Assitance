@@ -126,3 +126,85 @@ export function exportMeetingToPdf(meeting) {
     .replace(/^-|-$/g, '');
   doc.save(`${safeFilename || 'vinxa-meeting'}.pdf`);
 }
+
+function downloadBlobFile(filename, content, mimeType) {
+  const blob = new Blob([content], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  document.body.removeChild(anchor);
+  URL.revokeObjectURL(url);
+}
+
+function getSafeBaseName(meeting) {
+  return (
+    (meeting.title || 'vinxa-meeting')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '') || 'vinxa-meeting'
+  );
+}
+
+export function buildMeetingMarkdown(meeting) {
+  const notes = meeting.notes || {};
+  const lines = [
+    `# ${meeting.title || 'Untitled Meeting'}`,
+    `- **Date:** ${formatMeetingDateTime(meeting.startedAt)}`,
+    `- **Duration:** ${formatDurationHuman(meeting.durationSeconds)}`,
+    `- **Speakers:** ${meeting.speakerCount || notes.participants?.length || 0}`,
+    `- **Language:** ${meeting.transcriptLanguage || 'en'}`,
+    '',
+    '## 1. Meeting Summary',
+    notes.summary || 'No summary generated.',
+    '',
+    '## 2. Key Discussion Points',
+    ...(notes.keyPoints?.length ? notes.keyPoints.map((p) => `- ${p}`) : ['- None recorded']),
+    '',
+    '## 3. Decisions Made',
+    ...(notes.decisions?.length ? notes.decisions.map((d) => `- ${d}`) : ['- None recorded']),
+    '',
+    '## 4. Action Items',
+    ...(notes.actionItems?.length
+      ? notes.actionItems.map(
+          (a) =>
+            `- [${a.status || 'pending'}] **${a.task}** (Owner: ${a.assignee || 'Unassigned'}, Due: ${a.deadline || 'Unspecified'}, Priority: ${a.priority || 'medium'})`
+        )
+      : ['- None recorded']),
+    '',
+    '## 5. Deadlines',
+    ...(notes.deadlines?.length
+      ? notes.deadlines.map((d) => `- ${d.item}: ${d.date || 'Unspecified'} (${d.owner || 'Unassigned'})`)
+      : ['- None recorded']),
+    '',
+    '## 6. Participants',
+    notes.participants?.length ? notes.participants.join(', ') : 'Unspecified',
+    '',
+    '## 7. Highlights',
+    ...(notes.highlights?.length
+      ? notes.highlights.map(
+          (h) => `- [${h.timestampLabel || '00:00:00'}] **${h.speaker}**: ${h.text}${h.note ? ` _(Note: ${h.note})_` : ''}`
+        )
+      : ['- None']),
+    '',
+    '## 8. Full Transcript',
+    ...(meeting.transcript?.length
+      ? meeting.transcript.map((s) => `- \`[${s.timestampLabel}]\` **${s.speaker}**: ${s.text}`)
+      : ['No transcript segments.']),
+  ];
+  return lines.join('\n');
+}
+
+export function exportMeetingToMarkdown(meeting) {
+  downloadBlobFile(`${getSafeBaseName(meeting)}-notes.md`, buildMeetingMarkdown(meeting), 'text/markdown;charset=utf-8');
+}
+
+export function exportTranscriptToTxt(meeting) {
+  const header = `${meeting.title || 'Untitled Meeting'}\nDate: ${formatMeetingDateTime(meeting.startedAt)}\nDuration: ${formatDurationHuman(meeting.durationSeconds)}\n\n`;
+  const body = (meeting.transcript || [])
+    .map((s) => `[${s.timestampLabel}] ${s.speaker}${s.language ? ` (${s.language})` : ''}: ${s.text}`)
+    .join('\n');
+  downloadBlobFile(`${getSafeBaseName(meeting)}-transcript.txt`, header + (body || 'No transcript segments.'), 'text/plain;charset=utf-8');
+}

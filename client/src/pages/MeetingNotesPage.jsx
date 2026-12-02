@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Link, useParams, useSearchParams } from 'react-router-dom';
 import {
   ArrowLeft,
   Copy,
@@ -18,10 +18,17 @@ import {
   Loader2,
   AlertCircle,
   Languages,
+  Bookmark,
+  Send,
+  RefreshCw,
+  Activity,
+  FileText,
+  FileCode2,
 } from 'lucide-react';
 import { api } from '../services/api.js';
 import { useI18n } from '../context/I18nContext.jsx';
-import { OUTPUT_LANGUAGES, formatLanguageDisplay } from '../utils/languages.js';
+import { OUTPUT_LANGUAGES, TRANSCRIPT_LANGUAGES, formatLanguageDisplay } from '../utils/languages.js';
+import { MEETING_TEMPLATES, getTemplateLabel } from '../utils/templates.js';
 import {
   formatDurationHuman,
   formatMeetingDateTime,
@@ -29,10 +36,15 @@ import {
 } from '../utils/formatters.js';
 import { StatusBadge } from '../components/ui/StatusBadge.jsx';
 import { ShareModal } from '../components/notes/ShareModal.jsx';
-import { exportMeetingToPdf } from '../components/notes/pdfExport.js';
+import {
+  exportMeetingToMarkdown,
+  exportMeetingToPdf,
+  exportTranscriptToTxt,
+} from '../components/notes/pdfExport.js';
 
 export function MeetingNotesPage() {
   const { id } = useParams();
+  const [searchParams] = useSearchParams();
   const { t } = useI18n();
   const [meeting, setMeeting] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -42,8 +54,36 @@ export function MeetingNotesPage() {
   const [saving, setSaving] = useState(false);
   const [regenerating, setRegenerating] = useState(false);
   const [selectedOutputLanguage, setSelectedOutputLanguage] = useState('same');
+  const [selectedTemplate, setSelectedTemplate] = useState('general');
   const [copied, setCopied] = useState(false);
   const [shareOpen, setShareOpen] = useState(false);
+
+  // Highlights jump & bookmark state
+  const [highlightedSegmentId, setHighlightedSegmentId] = useState(null);
+  const segmentRefs = useRef(new Map());
+  const [newHighlightNote, setNewHighlightNote] = useState('');
+  const [newHighlightCategory, setNewHighlightCategory] = useState('key_point');
+  const [addingHighlight, setAddingHighlight] = useState(false);
+
+  // Action item create / filter / webhook state
+  const [taskStatusFilter, setTaskStatusFilter] = useState('all');
+  const [taskPriorityFilter, setTaskPriorityFilter] = useState('all');
+  const [newTaskOpen, setNewTaskOpen] = useState(false);
+  const [newTaskDraft, setNewTaskDraft] = useState({
+    task: '',
+    description: '',
+    assignee: 'Unassigned',
+    deadline: 'Unspecified',
+    priority: 'medium',
+  });
+  const [webhooks, setWebhooks] = useState([]);
+  const [selectedWebhookId, setSelectedWebhookId] = useState('');
+  const [sendingItemId, setSendingItemId] = useState(null);
+
+  // Non-destructive transcript translation state
+  const [translateTarget, setTranslateTarget] = useState('en');
+  const [translating, setTranslating] = useState(false);
+  const [activeTranslationLang, setActiveTranslationLang] = useState('original');
 
   const fetchMeeting = useCallback(async () => {
     try {
@@ -51,6 +91,9 @@ export function MeetingNotesPage() {
       setMeeting(data.meeting);
       if (data.meeting?.outputLanguage) {
         setSelectedOutputLanguage(data.meeting.outputLanguage);
+      }
+      if (data.meeting?.template) {
+        setSelectedTemplate(data.meeting.template);
       }
       setError('');
     } catch (err) {
@@ -62,7 +105,50 @@ export function MeetingNotesPage() {
 
   useEffect(() => {
     fetchMeeting();
+    api
+      .get('/webhooks')
+      .then(({ data }) => {
+        const enabled = (data.webhooks || []).filter((w) => w.enabled);
+        setWebhooks(enabled);
+        if (enabled.length > 0) setSelectedWebhookId(enabled[0].id);
+      })
+      .catch(() => setWebhooks([]));
   }, [fetchMeeting]);
+
+  const jumpToTranscript = useCallback(
+    (timestampLabel, segmentId) => {
+      const segments = meeting?.transcript || [];
+      let match = segmentId ? segments.find((s) => s.segmentId === segmentId) : null;
+      if (!match && timestampLabel) {
+        match =
+          segments.find((s) => s.timestampLabel === timestampLabel) ||
+          segments.find((s) => s.timestampLabel >= timestampLabel) ||
+          segments[segments.length - 1];
+      }
+      if (!match?.segmentId) return;
+      setHighlightedSegmentId(match.segmentId);
+      const node = segmentRefs.current.get(match.segmentId);
+      if (node && typeof node.scrollIntoView === 'function') {
+        node.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+      setTimeout(() => {
+        setHighlightedSegmentId((cur) => (cur === match.segmentId ? null : cur));
+      }, 4500);
+    },
+    [meeting?.transcript]
+  );
+
+  // Handle ?ts=... or ?segment=... deep links once meeting loads
+  useEffect(() => {
+    if (!meeting?.transcript?.length) return;
+    const ts = searchParams.get('ts');
+    const seg = searchParams.get('segment');
+    if (ts || seg) {
+      const timer = setTimeout(() => jumpToTranscript(ts, seg), 180);
+      return () => clearTimeout(timer);
+    }
+    return undefined;
+  }, [meeting?._id, meeting?.transcript?.length, searchParams, jumpToTranscript]);
 
   // Poll gently while meeting is still in 'processing' state
   useEffect(() => {
@@ -107,21 +193,98 @@ export function MeetingNotesPage() {
     }
   };
 
-  const handleToggleActionStatus = async (index) => {
+  const handleToggleActionStatus = async (item) => {
     const order = ['pending', 'in_progress', 'completed'];
-    const current = meeting.notes?.actionItems?.[index];
-    if (!current) return;
-    const nextStatus = order[(order.indexOf(current.status || 'pending') + 1) % order.length];
-    const updatedItems = (meeting.notes?.actionItems || []).map((item, idx) =>
-      idx === index ? { ...item, status: nextStatus } : item
-    );
+    const nextStatus = order[(order.indexOf(item.status || 'pending') + 1) % order.length];
     try {
-      const { data } = await api.patch(`/meetings/${id}`, {
-        notes: { actionItems: updatedItems },
+      const { data } = await api.patch(`/meetings/${id}/action-items/${item._id}`, {
+        status: nextStatus,
       });
       setMeeting(data.meeting);
     } catch (err) {
       setError(err.response?.data?.error || 'Failed to update task status.');
+    }
+  };
+
+  const handleCreateActionItem = async (e) => {
+    e.preventDefault();
+    if (!newTaskDraft.task.trim()) return;
+    try {
+      const { data } = await api.post(`/meetings/${id}/action-items`, newTaskDraft);
+      setMeeting(data.meeting);
+      setNewTaskDraft({
+        task: '',
+        description: '',
+        assignee: 'Unassigned',
+        deadline: 'Unspecified',
+        priority: 'medium',
+      });
+      setNewTaskOpen(false);
+    } catch (err) {
+      setError(err.response?.data?.error || 'Could not create action item.');
+    }
+  };
+
+  const handleDispatchWebhook = async (itemId) => {
+    if (!selectedWebhookId) {
+      setError('Configure an enabled webhook integration in Settings first.');
+      return;
+    }
+    setSendingItemId(itemId);
+    setError('');
+    try {
+      const { data } = await api.post(`/meetings/${id}/action-items/${itemId}/webhook`, {
+        integrationId: selectedWebhookId,
+        approved: true,
+      });
+      if (data?.meeting) setMeeting(data.meeting);
+    } catch (err) {
+      setError(err.response?.data?.error || 'Webhook delivery failed.');
+      await fetchMeeting();
+    } finally {
+      setSendingItemId(null);
+    }
+  };
+
+  const handleAddHighlight = async (e) => {
+    e.preventDefault();
+    if (!newHighlightNote.trim()) return;
+    setAddingHighlight(true);
+    try {
+      const lastSeg = meeting?.transcript?.[meeting.transcript.length - 1] || null;
+      const { data } = await api.post(`/meetings/${id}/highlights`, {
+        speaker: lastSeg?.speaker || 'Speaker 1',
+        text: newHighlightNote.trim(),
+        note: newHighlightNote.trim(),
+        segmentId: lastSeg?.segmentId || null,
+        startSeconds: lastSeg?.startSeconds || 0,
+        timestampLabel: lastSeg?.timestampLabel || '00:00:00',
+        category: newHighlightCategory,
+      });
+      setMeeting(data.meeting);
+      setNewHighlightNote('');
+    } catch (err) {
+      setError(err.response?.data?.error || 'Failed to add highlight.');
+    } finally {
+      setAddingHighlight(false);
+    }
+  };
+
+  const handleTranslateTranscript = async () => {
+    setTranslating(true);
+    setError('');
+    try {
+      const { data } = await api.post(`/meetings/${id}/translate`, {
+        targetLanguage: translateTarget,
+      });
+      setMeeting(data.meeting);
+      if (data.translation?.targetLanguage) {
+        setActiveTranslationLang(data.translation.targetLanguage);
+      }
+    } catch (err) {
+      setError(err.response?.data?.error || 'Transcript translation failed.');
+    } finally {
+      setTranslating(false);
     }
   };
 
@@ -133,6 +296,7 @@ export function MeetingNotesPage() {
     try {
       const { data } = await api.post(`/meetings/${id}/regenerate`, {
         outputLanguage: targetLang,
+        template: selectedTemplate,
       });
       setMeeting(data.meeting);
       if (data.meeting?.outputLanguage) {
@@ -184,6 +348,26 @@ export function MeetingNotesPage() {
     setTimeout(() => setCopied(false), 2000);
   };
 
+  const notes = meeting?.notes || {};
+  const activeTranslation = useMemo(
+    () =>
+      activeTranslationLang === 'original'
+        ? null
+        : (meeting?.translations || []).find((tr) => tr.targetLanguage === activeTranslationLang) ||
+          null,
+    [meeting?.translations, activeTranslationLang]
+  );
+
+  const filteredActionItems = useMemo(() => {
+    return (notes.actionItems || []).filter((item) => {
+      if (taskStatusFilter !== 'all' && item.status !== taskStatusFilter) return false;
+      if (taskPriorityFilter !== 'all' && (item.priority || 'medium') !== taskPriorityFilter) {
+        return false;
+      }
+      return true;
+    });
+  }, [notes.actionItems, taskStatusFilter, taskPriorityFilter]);
+
   if (loading) {
     return (
       <div className="flex items-center justify-center py-24">
@@ -208,7 +392,9 @@ export function MeetingNotesPage() {
     );
   }
 
-  const notes = meeting.notes || {};
+  if (!meeting) {
+    return null;
+  }
 
   return (
     <div className="space-y-6">
@@ -283,6 +469,17 @@ export function MeetingNotesPage() {
                 })}
               </span>
             )}
+            {meeting.template && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/[0.04] border border-white/[0.08] text-slate-300">
+                {getTemplateLabel(meeting.template)}
+              </span>
+            )}
+            {typeof meeting.latencyMetrics?.avgEndToEndMs === 'number' && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-500/10 border border-emerald-500/20 text-emerald-300 font-mono text-[11px]">
+                <Activity className="w-3 h-3" />
+                Avg lag: {meeting.latencyMetrics.avgEndToEndMs}ms
+              </span>
+            )}
           </div>
         </div>
 
@@ -327,12 +524,41 @@ export function MeetingNotesPage() {
               <button
                 type="button"
                 onClick={() => exportMeetingToPdf(meeting)}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-slate-200 text-xs font-medium transition-colors"
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-slate-200 text-xs font-medium transition-colors cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5" />
                 {t('notes.downloadPdf')}
               </button>
+              <button
+                type="button"
+                onClick={() => exportMeetingToMarkdown(meeting)}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-slate-200 text-xs font-medium transition-colors cursor-pointer"
+              >
+                <FileCode2 className="w-3.5 h-3.5" />
+                {t('notes.downloadMd')}
+              </button>
+              <button
+                type="button"
+                onClick={() => exportTranscriptToTxt(meeting)}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-slate-200 text-xs font-medium transition-colors cursor-pointer"
+              >
+                <FileText className="w-3.5 h-3.5" />
+                {t('notes.downloadTxt')}
+              </button>
               <div className="inline-flex items-center rounded-lg bg-white/[0.05] border border-white/[0.08] overflow-hidden">
+                <select
+                  aria-label="Meeting Template"
+                  value={selectedTemplate}
+                  disabled={regenerating}
+                  onChange={(e) => setSelectedTemplate(e.target.value)}
+                  className="bg-transparent px-2 py-2 text-xs text-slate-300 focus:outline-none border-r border-white/[0.08]"
+                >
+                  {MEETING_TEMPLATES.map((tpl) => (
+                    <option key={tpl.id} value={tpl.id} className="bg-[#0e1422] text-white">
+                      {tpl.label}
+                    </option>
+                  ))}
+                </select>
                 <select
                   aria-label={t('notes.outputLanguageLabel')}
                   value={selectedOutputLanguage}
@@ -561,11 +787,11 @@ export function MeetingNotesPage() {
 
           {/* 4. Action Items */}
           <section className="p-5 rounded-2xl bg-[#0e1422] border border-white/[0.08] space-y-3">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-sm font-semibold text-white uppercase tracking-wider">
                 {t('notes.sectionActionItems')}
               </h2>
-              {isEditing && (
+              {isEditing ? (
                 <button
                   type="button"
                   onClick={() =>
@@ -573,7 +799,7 @@ export function MeetingNotesPage() {
                       ...d,
                       actionItems: [
                         ...d.actionItems,
-                        { task: '', assignee: 'Unassigned', deadline: 'Unspecified', status: 'pending' },
+                        { task: '', description: '', assignee: 'Unassigned', deadline: 'Unspecified', priority: 'medium', status: 'pending' },
                       ],
                     }))
                   }
@@ -581,8 +807,85 @@ export function MeetingNotesPage() {
                 >
                   <Plus className="w-3.5 h-3.5" /> {t('notes.addActionItem')}
                 </button>
+              ) : (
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={taskStatusFilter}
+                    onChange={(e) => setTaskStatusFilter(e.target.value)}
+                    className="px-2 py-1 rounded bg-[#090d16] border border-white/[0.1] text-[11px] text-slate-300"
+                  >
+                    <option value="all">All Status</option>
+                    <option value="pending">Pending</option>
+                    <option value="in_progress">In Progress</option>
+                    <option value="completed">Completed</option>
+                  </select>
+                  <select
+                    value={taskPriorityFilter}
+                    onChange={(e) => setTaskPriorityFilter(e.target.value)}
+                    className="px-2 py-1 rounded bg-[#090d16] border border-white/[0.1] text-[11px] text-slate-300"
+                  >
+                    <option value="all">All Priority</option>
+                    <option value="high">High</option>
+                    <option value="medium">Medium</option>
+                    <option value="low">Low</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => setNewTaskOpen((prev) => !prev)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-300 border border-indigo-500/30 text-[11px] font-medium cursor-pointer"
+                  >
+                    <Plus className="w-3 h-3" /> Add Task
+                  </button>
+                </div>
               )}
             </div>
+
+            {!isEditing && newTaskOpen && (
+              <form
+                onSubmit={handleCreateActionItem}
+                className="p-3 rounded-xl bg-[#090d16] border border-indigo-500/30 grid grid-cols-1 sm:grid-cols-12 gap-2"
+              >
+                <input
+                  type="text"
+                  required
+                  placeholder="Task title"
+                  value={newTaskDraft.task}
+                  onChange={(e) => setNewTaskDraft((d) => ({ ...d, task: e.target.value }))}
+                  className="sm:col-span-5 px-2.5 py-1.5 rounded bg-[#0e1422] border border-white/[0.1] text-xs text-white"
+                />
+                <input
+                  type="text"
+                  placeholder="Assignee"
+                  value={newTaskDraft.assignee}
+                  onChange={(e) => setNewTaskDraft((d) => ({ ...d, assignee: e.target.value }))}
+                  className="sm:col-span-3 px-2.5 py-1.5 rounded bg-[#0e1422] border border-white/[0.1] text-xs text-white"
+                />
+                <input
+                  type="text"
+                  placeholder="Deadline"
+                  value={newTaskDraft.deadline}
+                  onChange={(e) => setNewTaskDraft((d) => ({ ...d, deadline: e.target.value }))}
+                  className="sm:col-span-2 px-2.5 py-1.5 rounded bg-[#0e1422] border border-white/[0.1] text-xs text-white"
+                />
+                <select
+                  value={newTaskDraft.priority}
+                  onChange={(e) => setNewTaskDraft((d) => ({ ...d, priority: e.target.value }))}
+                  className="sm:col-span-2 px-2 py-1.5 rounded bg-[#0e1422] border border-white/[0.1] text-xs text-white"
+                >
+                  <option value="high">High</option>
+                  <option value="medium">Medium</option>
+                  <option value="low">Low</option>
+                </select>
+                <div className="sm:col-span-12 flex justify-end gap-2">
+                  <button
+                    type="submit"
+                    className="px-3 py-1 rounded bg-indigo-600 text-white text-xs font-medium cursor-pointer"
+                  >
+                    Create Task
+                  </button>
+                </div>
+              </form>
+            )}
 
             {isEditing ? (
               <div className="space-y-3">
@@ -603,7 +906,7 @@ export function MeetingNotesPage() {
                           ),
                         }))
                       }
-                      className="sm:col-span-5 px-2.5 py-1.5 rounded bg-[#0e1422] border border-white/[0.08] text-xs text-white"
+                      className="sm:col-span-4 px-2.5 py-1.5 rounded bg-[#0e1422] border border-white/[0.08] text-xs text-white"
                     />
                     <input
                       type="text"
@@ -631,8 +934,24 @@ export function MeetingNotesPage() {
                           ),
                         }))
                       }
-                      className="sm:col-span-3 px-2.5 py-1.5 rounded bg-[#0e1422] border border-white/[0.08] text-xs text-white"
+                      className="sm:col-span-2 px-2.5 py-1.5 rounded bg-[#0e1422] border border-white/[0.08] text-xs text-white"
                     />
+                    <select
+                      value={item.priority || 'medium'}
+                      onChange={(e) =>
+                        setDraft((d) => ({
+                          ...d,
+                          actionItems: d.actionItems.map((a, i) =>
+                            i === idx ? { ...a, priority: e.target.value } : a
+                          ),
+                        }))
+                      }
+                      className="sm:col-span-2 px-2 py-1.5 rounded bg-[#0e1422] border border-white/[0.08] text-xs text-white"
+                    >
+                      <option value="high">High</option>
+                      <option value="medium">Medium</option>
+                      <option value="low">Low</option>
+                    </select>
                     <button
                       type="button"
                       onClick={() =>
@@ -648,54 +967,137 @@ export function MeetingNotesPage() {
                   </div>
                 ))}
               </div>
-            ) : notes.actionItems?.length ? (
+            ) : filteredActionItems.length > 0 ? (
               <div className="space-y-2.5">
-                {notes.actionItems.map((item, idx) => (
-                  <div
-                    key={item._id || idx}
-                    className="p-3.5 rounded-xl bg-[#090d16] border border-white/[0.06] flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                  >
-                    <div className="space-y-1">
-                      <p
-                        className={`text-sm font-medium ${
-                          item.status === 'completed'
-                            ? 'line-through text-slate-500'
-                            : 'text-slate-100'
-                        }`}
-                      >
-                        {item.task}
-                      </p>
-                      <div className="flex flex-wrap items-center gap-3 text-xs text-slate-400">
-                        <span>
-                          {t('notes.ownerLabel')}{' '}
-                          <strong className="text-slate-200">
-                            {item.assignee || t('notes.unassigned')}
-                          </strong>
-                        </span>
-                        <span>
-                          {t('notes.deadlineLabel')}{' '}
-                          <strong className="text-slate-200">
-                            {item.deadline || t('notes.unspecified')}
-                          </strong>
-                        </span>
+                {webhooks.length > 0 && (
+                  <div className="flex items-center justify-end gap-2 text-[11px] text-slate-400">
+                    <span>Webhook Target:</span>
+                    <select
+                      value={selectedWebhookId}
+                      onChange={(e) => setSelectedWebhookId(e.target.value)}
+                      className="px-2 py-1 rounded bg-[#090d16] border border-white/[0.1] text-slate-200"
+                    >
+                      {webhooks.map((w) => (
+                        <option key={w.id} value={w.id}>
+                          {w.name} ({w.type})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+                {filteredActionItems.map((item, idx) => {
+                  const latestDelivery =
+                    item.webhookDeliveries?.[item.webhookDeliveries.length - 1] || null;
+                  const succeededForSelected = item.webhookDeliveries?.find(
+                    (d) => d.integrationId === selectedWebhookId && d.status === 'success'
+                  );
+                  return (
+                    <div
+                      key={item._id || idx}
+                      className="p-3.5 rounded-xl bg-[#090d16] border border-white/[0.06] flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                    >
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase border ${
+                              item.priority === 'high'
+                                ? 'bg-rose-500/15 text-rose-300 border-rose-500/30'
+                                : item.priority === 'low'
+                                  ? 'bg-slate-500/15 text-slate-300 border-slate-500/30'
+                                  : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                            }`}
+                          >
+                            {item.priority || 'medium'}
+                          </span>
+                          <p
+                            className={`text-sm font-medium ${
+                              item.status === 'completed'
+                                ? 'line-through text-slate-500'
+                                : 'text-slate-100'
+                            }`}
+                          >
+                            {item.task}
+                          </p>
+                        </div>
+                        {item.description && (
+                          <p className="text-xs text-slate-400">{item.description}</p>
+                        )}
+                        <div className="flex flex-wrap items-center gap-3 text-xs text-slate-400">
+                          <span>
+                            {t('notes.ownerLabel')}{' '}
+                            <strong className="text-slate-200">
+                              {item.assignee || t('notes.unassigned')}
+                            </strong>
+                          </span>
+                          <span>
+                            {t('notes.deadlineLabel')}{' '}
+                            <strong className="text-slate-200">
+                              {item.deadline || t('notes.unspecified')}
+                            </strong>
+                          </span>
+                          {item.sourceTimestamp && (
+                            <button
+                              type="button"
+                              onClick={() => jumpToTranscript(item.sourceTimestamp)}
+                              className="font-mono text-[11px] text-indigo-300 hover:underline cursor-pointer"
+                            >
+                              @{item.sourceTimestamp}
+                            </button>
+                          )}
+                        </div>
+                        {latestDelivery && (
+                          <p
+                            className={`text-[11px] ${
+                              latestDelivery.status === 'success' ? 'text-emerald-300' : 'text-rose-300'
+                            }`}
+                          >
+                            {latestDelivery.status === 'success'
+                              ? `Sent to ${latestDelivery.integrationName}${latestDelivery.externalId ? ` (${latestDelivery.externalId})` : ''}`
+                              : `Webhook failed: ${latestDelivery.errorMessage}`}
+                          </p>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleToggleActionStatus(item)}
+                          className={`px-2.5 py-1 rounded-md text-xs font-medium border capitalize cursor-pointer ${
+                            item.status === 'completed'
+                              ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                              : item.status === 'in_progress'
+                                ? 'bg-sky-500/15 text-sky-300 border-sky-500/30'
+                                : 'bg-white/[0.04] text-slate-300 border-white/[0.1]'
+                          }`}
+                        >
+                          {(item.status || 'pending').replace('_', ' ')}
+                        </button>
+
+                        {webhooks.length > 0 && item._id && (
+                          <button
+                            type="button"
+                            disabled={sendingItemId === item._id || Boolean(succeededForSelected)}
+                            onClick={() => handleDispatchWebhook(item._id)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-200 border border-indigo-500/30 text-xs font-medium disabled:opacity-50 cursor-pointer"
+                          >
+                            {sendingItemId === item._id ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : latestDelivery?.status === 'failed' ? (
+                              <RefreshCw className="w-3 h-3" />
+                            ) : (
+                              <Send className="w-3 h-3" />
+                            )}
+                            {succeededForSelected
+                              ? 'Sent'
+                              : latestDelivery?.status === 'failed'
+                                ? 'Retry'
+                                : 'Send'}
+                          </button>
+                        )}
                       </div>
                     </div>
-
-                    <button
-                      type="button"
-                      onClick={() => handleToggleActionStatus(idx)}
-                      className={`px-2.5 py-1 rounded-md text-xs font-medium border capitalize shrink-0 cursor-pointer ${
-                        item.status === 'completed'
-                          ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
-                          : item.status === 'in_progress'
-                            ? 'bg-sky-500/15 text-sky-300 border-sky-500/30'
-                            : 'bg-white/[0.04] text-slate-300 border-white/[0.1]'
-                      }`}
-                    >
-                      {(item.status || 'pending').replace('_', ' ')}
-                    </button>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             ) : (
               <p className="text-sm text-slate-500">{t('notes.noActionItems')}</p>
@@ -751,22 +1153,169 @@ export function MeetingNotesPage() {
               )}
             </section>
           </div>
+
+          {/* Highlights & Bookmarks (Click to jump to transcript) */}
+          <section className="p-5 rounded-2xl bg-[#0e1422] border border-white/[0.08] space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold text-white uppercase tracking-wider flex items-center gap-2">
+                <Bookmark className="w-4 h-4 text-amber-400" />
+                Highlights ({notes.highlights?.length || 0})
+              </h2>
+              <span className="text-[11px] text-slate-400">Select any highlight to jump in transcript</span>
+            </div>
+
+            <form onSubmit={handleAddHighlight} className="flex flex-col sm:flex-row gap-2">
+              <select
+                value={newHighlightCategory}
+                onChange={(e) => setNewHighlightCategory(e.target.value)}
+                className="px-2.5 py-2 rounded-lg bg-[#090d16] border border-white/[0.1] text-xs text-slate-200"
+              >
+                <option value="key_point">Key Point</option>
+                <option value="decision">Decision</option>
+                <option value="action">Action</option>
+                <option value="question">Question</option>
+              </select>
+              <input
+                type="text"
+                value={newHighlightNote}
+                onChange={(e) => setNewHighlightNote(e.target.value)}
+                placeholder="Bookmark a moment or note..."
+                className="flex-1 px-3 py-2 rounded-lg bg-[#090d16] border border-white/[0.1] text-xs text-white placeholder-slate-500"
+              />
+              <button
+                type="submit"
+                disabled={addingHighlight || !newHighlightNote.trim()}
+                className="px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium disabled:opacity-50 cursor-pointer"
+              >
+                Add Highlight
+              </button>
+            </form>
+
+            {notes.highlights?.length ? (
+              <div className="space-y-2">
+                {notes.highlights.map((h, idx) => (
+                  <button
+                    key={h._id || idx}
+                    type="button"
+                    onClick={() => jumpToTranscript(h.timestampLabel, h.segmentId)}
+                    className="w-full text-left p-3 rounded-xl bg-[#090d16] hover:border-indigo-500/40 border border-white/[0.06] transition-colors space-y-1 cursor-pointer"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <div className="flex items-center gap-2">
+                        <span className="font-medium text-indigo-300">{h.speaker}</span>
+                        <span className="px-1.5 py-0.5 rounded bg-white/[0.05] text-[10px] capitalize text-slate-300">
+                          {(h.category || 'key_point').replace('_', ' ')}
+                        </span>
+                        {h.isManual && (
+                          <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 text-[10px]">
+                            Bookmarked
+                          </span>
+                        )}
+                      </div>
+                      <span className="font-mono text-indigo-300">[{h.timestampLabel}] →</span>
+                    </div>
+                    <p className="text-xs sm:text-sm text-slate-200">{h.text}</p>
+                    {h.note && h.note !== h.text && (
+                      <p className="text-xs text-amber-300/90">Note: {h.note}</p>
+                    )}
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <p className="text-sm text-slate-500">No highlights recorded yet.</p>
+            )}
+          </section>
         </div>
 
-        {/* Right Column: 7. Full Transcript */}
-        <section className="p-5 rounded-2xl bg-[#0e1422] border border-white/[0.08] flex flex-col max-h-[820px]">
-          <h2 className="text-sm font-semibold text-white uppercase tracking-wider mb-3">
-            {t('notes.sectionTranscript', { count: meeting.transcript?.length || 0 })}
-          </h2>
+        {/* Right Column: 7. Full Transcript + Non-Destructive Translation */}
+        <section className="p-5 rounded-2xl bg-[#0e1422] border border-white/[0.08] flex flex-col max-h-[880px]">
+          <div className="flex flex-col gap-2.5 mb-3 pb-3 border-b border-white/[0.07]">
+            <h2 className="text-sm font-semibold text-white uppercase tracking-wider">
+              {t('notes.sectionTranscript', { count: meeting.transcript?.length || 0 })}
+            </h2>
+
+            {meeting.transcript?.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  aria-label="Translate transcript language"
+                  value={translateTarget}
+                  onChange={(e) => setTranslateTarget(e.target.value)}
+                  className="flex-1 min-w-[120px] px-2.5 py-1.5 rounded-lg bg-[#090d16] border border-white/[0.1] text-xs text-slate-200"
+                >
+                  {TRANSCRIPT_LANGUAGES.filter((l) => l.code !== 'auto' && l.code !== 'hinglish').map(
+                    (lang) => (
+                      <option key={lang.code} value={lang.code}>
+                        {lang.label}
+                      </option>
+                    )
+                  )}
+                </select>
+                <button
+                  type="button"
+                  disabled={translating}
+                  onClick={handleTranslateTranscript}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-200 border border-indigo-500/30 text-xs font-medium cursor-pointer disabled:opacity-50"
+                >
+                  {translating ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <Languages className="w-3 h-3" />
+                  )}
+                  {translating ? 'Translating...' : 'Translate (Keep Original)'}
+                </button>
+              </div>
+            )}
+
+            {(meeting.translations || []).length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setActiveTranslationLang('original')}
+                  className={`px-2 py-0.5 rounded text-[11px] font-medium cursor-pointer ${
+                    activeTranslationLang === 'original'
+                      ? 'bg-indigo-600 text-white'
+                      : 'bg-white/[0.05] text-slate-400 hover:text-white'
+                  }`}
+                >
+                  Original Only
+                </button>
+                {meeting.translations.map((tr) => (
+                  <button
+                    key={tr.targetLanguage}
+                    type="button"
+                    onClick={() => setActiveTranslationLang(tr.targetLanguage)}
+                    className={`px-2 py-0.5 rounded text-[11px] font-medium cursor-pointer ${
+                      activeTranslationLang === tr.targetLanguage
+                        ? 'bg-indigo-600 text-white'
+                        : 'bg-white/[0.05] text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    + {tr.targetLabel || tr.targetLanguage.toUpperCase()}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
 
           <div className="flex-1 overflow-y-auto space-y-3 pr-1">
             {meeting.transcript?.length ? (
               meeting.transcript.map((seg) => {
                 const palette = getSpeakerColor(seg.speaker);
+                const isHighlighted = highlightedSegmentId === seg.segmentId;
+                const translatedRow = activeTranslation?.segments?.find(
+                  (ts) => ts.segmentId === seg.segmentId
+                );
                 return (
                   <div
                     key={seg.segmentId}
-                    className="p-3 rounded-lg bg-[#090d16] border border-white/[0.05] space-y-1"
+                    ref={(el) => {
+                      if (el) segmentRefs.current.set(seg.segmentId, el);
+                    }}
+                    className={`p-3 rounded-lg border space-y-1 transition-all ${
+                      isHighlighted
+                        ? 'bg-indigo-500/15 border-amber-400 ring-1 ring-amber-400/50'
+                        : 'bg-[#090d16] border-white/[0.05]'
+                    }`}
                   >
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
@@ -782,6 +1331,11 @@ export function MeetingNotesPage() {
                       </span>
                     </div>
                     <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">{seg.text}</p>
+                    {translatedRow?.translatedText && (
+                      <p className="text-xs text-indigo-200/90 bg-indigo-500/[0.08] border-l-2 border-indigo-400 pl-2.5 py-1 mt-1.5 rounded-r">
+                        {translatedRow.translatedText}
+                      </p>
+                    )}
                   </div>
                 );
               })

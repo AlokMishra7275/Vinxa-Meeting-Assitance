@@ -94,6 +94,7 @@ router.patch('/preferences', requireAuth, async (req, res) => {
       autoScrollTranscript,
       autoGenerateNotes,
       interfaceLanguage,
+      theme,
       defaultTranscriptLanguage,
       defaultOutputLanguage,
     } = req.body || {};
@@ -112,6 +113,9 @@ router.patch('/preferences', requireAuth, async (req, res) => {
     }
     if (INTERFACE_LANGUAGES.includes(interfaceLanguage)) {
       updates['preferences.interfaceLanguage'] = interfaceLanguage;
+    }
+    if (['dark', 'light'].includes(theme)) {
+      updates['preferences.theme'] = theme;
     }
     if (typeof defaultTranscriptLanguage === 'string') {
       updates['preferences.defaultTranscriptLanguage'] = normalizeTranscriptLanguage(

@@ -74,7 +74,9 @@ export function HighlightsPage() {
                 <div className="flex items-center justify-between pt-3 border-t border-white/[0.06] text-xs">
                   <span className={`font-medium ${speakerColor.text}`}>{h.speaker}</span>
                   <Link
-                    to={`/app/meetings/${h.meetingId}`}
+                    to={`/app/meetings/${h.meetingId}?ts=${encodeURIComponent(h.timestampLabel || '')}${
+                      h.segmentId ? `&segment=${encodeURIComponent(h.segmentId)}` : ''
+                    }`}
                     className="inline-flex items-center gap-1 text-slate-400 hover:text-indigo-300"
                   >
                     <span className="truncate max-w-[160px]">{h.meetingTitle}</span>
@@ -82,6 +84,11 @@ export function HighlightsPage() {
                     <ArrowUpRight className="w-3.5 h-3.5" />
                   </Link>
                 </div>
+                {h.note && (
+                  <p className="text-xs text-amber-300/90 bg-amber-500/10 border border-amber-500/20 rounded-lg px-2.5 py-1.5">
+                    Note: {h.note}
+                  </p>
+                )}
               </div>
             );
           })}

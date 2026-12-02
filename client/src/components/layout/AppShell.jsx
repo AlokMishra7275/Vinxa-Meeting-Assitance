@@ -4,21 +4,26 @@ import {
   LayoutDashboard,
   FolderKanban,
   Mic,
+  ListTodo,
   Sparkles,
   Search,
   Settings,
   LogOut,
   Menu,
   X,
+  Sun,
+  Moon,
 } from 'lucide-react';
 import { BrandLogo } from '../ui/BrandLogo.jsx';
 import { useAuth } from '../../context/AuthContext.jsx';
 import { useI18n } from '../../context/I18nContext.jsx';
+import { useTheme } from '../../context/ThemeContext.jsx';
 
 const NAV_ITEMS = [
   { to: '/app', labelKey: 'nav.overview', icon: LayoutDashboard, end: true },
   { to: '/app/meetings', labelKey: 'nav.meetings', icon: FolderKanban },
   { to: '/app/record', labelKey: 'nav.record', icon: Mic, accent: true },
+  { to: '/app/tasks', labelKey: 'nav.tasks', icon: ListTodo },
   { to: '/app/highlights', labelKey: 'nav.highlights', icon: Sparkles },
   { to: '/app/search', labelKey: 'nav.search', icon: Search },
   { to: '/app/settings', labelKey: 'nav.settings', icon: Settings },
@@ -27,6 +32,7 @@ const NAV_ITEMS = [
 export function AppShell() {
   const { user, logout } = useAuth();
   const { t } = useI18n();
+  const { theme, toggleTheme } = useTheme();
   const navigate = useNavigate();
   const [mobileOpen, setMobileOpen] = useState(false);
 
@@ -76,7 +82,20 @@ export function AppShell() {
         })}
       </nav>
 
-      <div className="p-3 border-t border-white/[0.07]">
+      <div className="p-3 border-t border-white/[0.07] space-y-2">
+        <button
+          type="button"
+          onClick={toggleTheme}
+          className="w-full flex items-center justify-between px-3 py-2 rounded-lg bg-white/[0.03] hover:bg-white/[0.06] border border-white/[0.05] text-xs font-medium text-slate-300 transition-colors cursor-pointer"
+        >
+          <span>{theme === 'light' ? t('nav.themeDark') : t('nav.themeLight')}</span>
+          {theme === 'light' ? (
+            <Moon className="w-3.5 h-3.5 text-indigo-400" />
+          ) : (
+            <Sun className="w-3.5 h-3.5 text-amber-400" />
+          )}
+        </button>
+
         <div className="flex items-center justify-between gap-2 px-3 py-2.5 rounded-lg bg-white/[0.03] border border-white/[0.05]">
           <div className="min-w-0">
             <p className="text-sm font-medium text-slate-200 truncate">{user?.name}</p>

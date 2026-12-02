@@ -41,6 +41,11 @@ const userSchema = new mongoose.Schema(
         enum: ['en', 'hi'],
         default: 'en',
       },
+      theme: {
+        type: String,
+        enum: ['dark', 'light'],
+        default: 'dark',
+      },
       defaultTranscriptLanguage: {
         type: String,
         default: 'en',
@@ -48,6 +53,41 @@ const userSchema = new mongoose.Schema(
       defaultOutputLanguage: {
         type: String,
         default: 'same',
+      },
+    },
+    integrations: {
+      webhooks: {
+        type: [
+          new mongoose.Schema(
+            {
+              name: { type: String, required: true, trim: true, maxlength: 80 },
+              type: {
+                type: String,
+                enum: ['generic', 'jira', 'azure_devops'],
+                default: 'generic',
+              },
+              url: { type: String, required: true, trim: true, maxlength: 500 },
+              authScheme: {
+                type: String,
+                enum: ['none', 'bearer', 'basic', 'api_key'],
+                default: 'none',
+              },
+              authHeaderName: { type: String, default: 'Authorization', trim: true, maxlength: 80 },
+              encryptedSecret: { type: String, default: '', select: false },
+              emailOrUser: { type: String, default: '', trim: true, maxlength: 160 },
+              projectKey: { type: String, default: '', trim: true, maxlength: 80 },
+              organization: { type: String, default: '', trim: true, maxlength: 120 },
+              issueType: { type: String, default: 'Task', trim: true, maxlength: 60 },
+              workItemType: { type: String, default: 'Task', trim: true, maxlength: 60 },
+              enabled: { type: Boolean, default: true },
+              lastTestedAt: { type: Date, default: null },
+              lastTestOk: { type: Boolean, default: null },
+              lastTestMessage: { type: String, default: '' },
+            },
+            { _id: true, timestamps: true }
+          ),
+        ],
+        default: [],
       },
     },
   },

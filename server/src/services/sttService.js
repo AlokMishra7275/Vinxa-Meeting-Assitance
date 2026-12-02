@@ -142,6 +142,7 @@ export class DeepgramStreamSession {
     this.pendingChunks = [];
     this.forwardedChunks = 0;
     this.forwardedBytes = 0;
+    this.lastAudioForwardedAt = null;
     this.readyPromise = null;
     this._resolveReady = null;
   }
@@ -226,6 +227,13 @@ export class DeepgramStreamSession {
           configuredLanguage: this.language,
         });
         if (!segment) return;
+
+        const sttReceivedAt = Date.now();
+        segment.sttReceivedAt = sttReceivedAt;
+        segment.serverToSttMs =
+          typeof this.lastAudioForwardedAt === 'number'
+            ? Math.max(0, sttReceivedAt - this.lastAudioForwardedAt)
+            : null;
 
         if (segment.isFinal) {
           console.log(
@@ -314,6 +322,7 @@ export class DeepgramStreamSession {
 
   _sendBuffer(buffer) {
     this.ws.send(buffer);
+    this.lastAudioForwardedAt = Date.now();
     this.forwardedChunks += 1;
     this.forwardedBytes += buffer.length;
     if (this.forwardedChunks === 1 || this.forwardedChunks % 20 === 0) {
