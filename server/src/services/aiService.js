@@ -290,9 +290,200 @@ export function parseJsonResponse(rawText) {
   return parsed;
 }
 
-function summarizeProviderError(err) {
-  const msg = String(err?.message || err || 'Unknown AI error');
-  return msg.length > 240 ? `${msg.slice(0, 240)}...` : msg;
+export function sanitizeProviderText(rawText) {
+  let msg = String(rawText || 'Unknown AI error');
+  if (env.geminiApiKey) msg = msg.split(env.geminiApiKey).join('[REDACTED_KEY]');
+  if (env.openaiApiKey) msg = msg.split(env.openaiApiKey).join('[REDACTED_KEY]');
+  msg = msg.replace(/AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED_KEY]');
+  msg = msg.replace(/sk-[0-9A-Za-z_-]{15,}/g, '[REDACTED_KEY]');
+  return msg;
+}
+
+function parseEmbeddedProviderError(rawMsg) {
+  const start = rawMsg.indexOf('{');
+  const end = rawMsg.lastIndexOf('}');
+  if (start === -1 || end <= start) return null;
+  try {
+    const obj = JSON.parse(rawMsg.slice(start, end + 1));
+    return obj?.error && typeof obj.error === 'object' ? obj.error : obj;
+  } catch {
+    return null;
+  }
+}
+
+export function classifyProviderError(provider, err, model = '') {
+  const rawMsg = sanitizeProviderText(err?.message || err || 'Unknown AI error');
+  const embedded = parseEmbeddedProviderError(rawMsg);
+  const httpStatus = Number(err?.status || err?.statusCode || embedded?.code) || null;
+  const apiStatus = String(err?.error?.status || embedded?.status || '').trim() || null;
+  const errorCode = String(err?.code || err?.error?.code || embedded?.type || '').trim() || null;
+  const detailMsg = sanitizeProviderText(embedded?.message || rawMsg);
+  const lower = `${apiStatus || ''} ${errorCode || ''} ${detailMsg}`.toLowerCase();
+
+  if (provider === 'gemini') {
+    if (
+      lower.includes('location is not supported') ||
+      lower.includes('user location') ||
+      (httpStatus === 400 && apiStatus === 'FAILED_PRECONDITION')
+    ) {
+      return {
+        provider: 'gemini',
+        model,
+        httpStatus: httpStatus || 400,
+        apiStatus: apiStatus || 'FAILED_PRECONDITION',
+        category: 'location_restricted',
+        retryOtherModels: false,
+        sanitizedDetail: detailMsg,
+        userMessage: `Gemini${model ? ` (${model})` : ''} failed (HTTP ${httpStatus || 400} ${apiStatus || 'FAILED_PRECONDITION'}): User location is not supported for Google AI Studio API access from this server region.`,
+      };
+    }
+
+    if (
+      httpStatus === 401 ||
+      (httpStatus === 403 && (lower.includes('api key') || lower.includes('permission'))) ||
+      lower.includes('api_key_invalid') ||
+      lower.includes('invalid api key')
+    ) {
+      return {
+        provider: 'gemini',
+        model,
+        httpStatus,
+        apiStatus,
+        category: 'invalid_key',
+        retryOtherModels: false,
+        sanitizedDetail: detailMsg,
+        userMessage: `Gemini${model ? ` (${model})` : ''} failed (HTTP ${httpStatus || 403}): Invalid or unauthorized GEMINI_API_KEY.`,
+      };
+    }
+
+    if (
+      httpStatus === 429 ||
+      apiStatus === 'RESOURCE_EXHAUSTED' ||
+      lower.includes('quota') ||
+      lower.includes('rate limit')
+    ) {
+      return {
+        provider: 'gemini',
+        model,
+        httpStatus: httpStatus || 429,
+        apiStatus: apiStatus || 'RESOURCE_EXHAUSTED',
+        category: 'quota_exceeded',
+        retryOtherModels: false,
+        sanitizedDetail: detailMsg,
+        userMessage: `Gemini${model ? ` (${model})` : ''} failed (HTTP ${httpStatus || 429}): API quota or rate limit exceeded.`,
+      };
+    }
+
+    if (
+      httpStatus === 404 ||
+      lower.includes('not found') ||
+      lower.includes('not supported for generatecontent') ||
+      lower.includes('unsupported model')
+    ) {
+      return {
+        provider: 'gemini',
+        model,
+        httpStatus: httpStatus || 404,
+        apiStatus,
+        category: 'model_error',
+        retryOtherModels: true,
+        sanitizedDetail: detailMsg,
+        userMessage: `Gemini${model ? ` (${model})` : ''} failed (HTTP ${httpStatus || 404}): ${detailMsg}`,
+      };
+    }
+
+    if (
+      httpStatus === 503 ||
+      httpStatus === 502 ||
+      httpStatus === 504 ||
+      apiStatus === 'UNAVAILABLE' ||
+      lower.includes('unavailable') ||
+      lower.includes('timed out')
+    ) {
+      return {
+        provider: 'gemini',
+        model,
+        httpStatus,
+        apiStatus,
+        category: 'transient_unavailable',
+        retryOtherModels: true,
+        sanitizedDetail: detailMsg,
+        userMessage: `Gemini${model ? ` (${model})` : ''} failed (${httpStatus || '503'}): Temporary availability or timeout issue.`,
+      };
+    }
+
+    return {
+      provider: 'gemini',
+      model,
+      httpStatus,
+      apiStatus,
+      category: 'other_error',
+      retryOtherModels: true,
+      sanitizedDetail: detailMsg,
+      userMessage: `Gemini${model ? ` (${model})` : ''} failed${httpStatus ? ` (HTTP ${httpStatus})` : ''}: ${detailMsg}`,
+    };
+  }
+
+  // OpenAI classification
+  if (
+    lower.includes('insufficient_quota') ||
+    lower.includes('no credits remaining') ||
+    lower.includes('credit_balance_exhausted') ||
+    lower.includes('exceeded your current quota')
+  ) {
+    return {
+      provider: 'openai',
+      model,
+      httpStatus: httpStatus || 429,
+      apiStatus: errorCode || 'insufficient_quota',
+      category: 'insufficient_credits',
+      retryOtherModels: false,
+      sanitizedDetail: detailMsg,
+      userMessage: `OpenAI fallback${model ? ` (${model})` : ''} failed (HTTP ${httpStatus || 429}): Account has no credits remaining / billing quota exhausted.`,
+    };
+  }
+
+  if (httpStatus === 429) {
+    return {
+      provider: 'openai',
+      model,
+      httpStatus: 429,
+      apiStatus: errorCode || 'rate_limit',
+      category: 'quota_exceeded',
+      retryOtherModels: false,
+      sanitizedDetail: detailMsg,
+      userMessage: `OpenAI fallback${model ? ` (${model})` : ''} failed (HTTP 429): Rate limit reached.`,
+    };
+  }
+
+  if (httpStatus === 401 || lower.includes('invalid_api_key')) {
+    return {
+      provider: 'openai',
+      model,
+      httpStatus: 401,
+      apiStatus: errorCode,
+      category: 'invalid_key',
+      retryOtherModels: false,
+      sanitizedDetail: detailMsg,
+      userMessage: `OpenAI fallback${model ? ` (${model})` : ''} failed (HTTP 401): Invalid OPENAI_API_KEY.`,
+    };
+  }
+
+  return {
+    provider: 'openai',
+    model,
+    httpStatus,
+    apiStatus: errorCode,
+    category: 'other_error',
+    retryOtherModels: false,
+    sanitizedDetail: detailMsg,
+    userMessage: `OpenAI fallback${model ? ` (${model})` : ''} failed${httpStatus ? ` (HTTP ${httpStatus})` : ''}: ${detailMsg}`,
+  };
+}
+
+function summarizeProviderError(err, provider = 'gemini', model = '') {
+  const info = classifyProviderError(provider, err, model);
+  return info.userMessage.length > 260 ? `${info.userMessage.slice(0, 260)}...` : info.userMessage;
 }
 
 function withTimeout(promise, ms, label) {
@@ -304,12 +495,12 @@ function withTimeout(promise, ms, label) {
   ]);
 }
 
-async function callGeminiWithFallback(prompt) {
-  if (!env.geminiApiKey) {
+export async function callGeminiWithFallback(prompt, { _generateContent = null } = {}) {
+  if (!env.geminiApiKey && typeof _generateContent !== 'function') {
     throw new Error('GEMINI_API_KEY is not configured on the server.');
   }
 
-  const ai = new GoogleGenAI({ apiKey: env.geminiApiKey });
+  const ai = typeof _generateContent === 'function' ? null : new GoogleGenAI({ apiKey: env.geminiApiKey });
   const candidates = [
     ...new Set([
       env.geminiModel,
@@ -327,14 +518,16 @@ async function callGeminiWithFallback(prompt) {
   for (const model of candidates) {
     try {
       const response = await withTimeout(
-        ai.models.generateContent({
-          model,
-          contents: prompt,
-          config: {
-            temperature: 0.1,
-            responseMimeType: 'application/json',
-          },
-        }),
+        typeof _generateContent === 'function'
+          ? _generateContent({ model, prompt })
+          : ai.models.generateContent({
+              model,
+              contents: prompt,
+              config: {
+                temperature: 0.1,
+                responseMimeType: 'application/json',
+              },
+            }),
         AI_REQUEST_TIMEOUT_MS,
         `Gemini (${model})`
       );
@@ -346,75 +539,120 @@ async function callGeminiWithFallback(prompt) {
       console.log(`[AI] Meeting notes generated via gemini:${model}`);
       return { text: response.text, providerUsed: `gemini:${model}` };
     } catch (err) {
+      const classified = classifyProviderError('gemini', err, model);
       console.warn(
-        `[AI] Gemini model ${model} failed (${err?.status || 'err'}): ${summarizeProviderError(err)}`
+        `[AI] Gemini model ${model} failed (${classified.httpStatus || 'err'} / ${classified.category}): ${classified.sanitizedDetail.slice(0, 200)}`
       );
+      err._vinxaClassification = classified;
       lastError = err;
+
+      // Do not hammer 7 more models when failure is region/key/account-quota wide
+      if (!classified.retryOtherModels) {
+        break;
+      }
     }
   }
   throw lastError;
 }
 
-async function callOpenAI(prompt) {
-  const openai = new OpenAI({ apiKey: env.openaiApiKey });
-  const completion = await withTimeout(
-    openai.chat.completions.create({
-      model: env.openaiModel,
-      temperature: 0.1,
-      response_format: { type: 'json_object' },
-      messages: [
-        {
-          role: 'system',
-          content: 'You extract strictly grounded meeting intelligence in valid JSON.',
-        },
-        { role: 'user', content: prompt },
-      ],
-    }),
-    AI_REQUEST_TIMEOUT_MS,
-    `OpenAI (${env.openaiModel})`
-  );
-  return {
-    text: completion.choices?.[0]?.message?.content || '{}',
-    providerUsed: `openai:${env.openaiModel}`,
-  };
+export async function callOpenAI(prompt, { _createCompletion = null } = {}) {
+  // maxRetries: 0 avoids repeated SDK retries on terminal HTTP 429 billing/credit exhaustion errors
+  const openai =
+    typeof _createCompletion === 'function'
+      ? null
+      : new OpenAI({ apiKey: env.openaiApiKey, maxRetries: 0 });
+  try {
+    const completion = await withTimeout(
+      typeof _createCompletion === 'function'
+        ? _createCompletion({ model: env.openaiModel, prompt })
+        : openai.chat.completions.create({
+            model: env.openaiModel,
+            temperature: 0.1,
+            response_format: { type: 'json_object' },
+            messages: [
+              {
+                role: 'system',
+                content: 'You extract strictly grounded meeting intelligence in valid JSON.',
+              },
+              { role: 'user', content: prompt },
+            ],
+          }),
+      AI_REQUEST_TIMEOUT_MS,
+      `OpenAI (${env.openaiModel})`
+    );
+    return {
+      text: completion.choices?.[0]?.message?.content || '{}',
+      providerUsed: `openai:${env.openaiModel}`,
+    };
+  } catch (err) {
+    const classified = classifyProviderError('openai', err, env.openaiModel);
+    console.warn(
+      `[AI] OpenAI (${env.openaiModel}) failed (${classified.httpStatus || 'err'} / ${classified.category}): ${classified.sanitizedDetail.slice(0, 200)}`
+    );
+    err._vinxaClassification = classified;
+    throw err;
+  }
 }
 
-async function callConfiguredModel(prompt) {
+export async function callConfiguredModel(
+  prompt,
+  { _geminiCaller = null, _openaiCaller = null } = {}
+) {
   const { aiProvider } = getProviderReadiness();
-  if (!aiProvider) {
+  if (!aiProvider && typeof _geminiCaller !== 'function' && typeof _openaiCaller !== 'function') {
     throw new Error('NO_AI_PROVIDER_CONFIGURED');
   }
 
-  if (aiProvider === 'gemini') {
+  const runGemini = _geminiCaller || ((p) => callGeminiWithFallback(p));
+  const runOpenAI = _openaiCaller || ((p) => callOpenAI(p));
+  const effectivePrimary = aiProvider || 'gemini';
+
+  if (effectivePrimary === 'gemini') {
     try {
-      return await callGeminiWithFallback(prompt);
+      return await runGemini(prompt);
     } catch (geminiErr) {
-      if (env.aiProvider === 'auto' && env.openaiApiKey) {
+      const geminiInfo =
+        geminiErr?._vinxaClassification || classifyProviderError('gemini', geminiErr, env.geminiModel);
+
+      if (env.aiProvider === 'auto' && (env.openaiApiKey || typeof _openaiCaller === 'function')) {
         try {
-          return await callOpenAI(prompt);
+          return await runOpenAI(prompt);
         } catch (openaiErr) {
-          throw new Error(
-            `Gemini failed (${summarizeProviderError(geminiErr)}); OpenAI fallback failed (${summarizeProviderError(openaiErr)})`
-          );
+          const openaiInfo =
+            openaiErr?._vinxaClassification ||
+            classifyProviderError('openai', openaiErr, env.openaiModel);
+          const err = new Error(`${geminiInfo.userMessage} | ${openaiInfo.userMessage}`);
+          err.providerDiagnostics = { gemini: geminiInfo, openai: openaiInfo };
+          throw err;
         }
       }
-      throw geminiErr;
+
+      const wrapped = new Error(geminiInfo.userMessage);
+      wrapped.providerDiagnostics = { gemini: geminiInfo };
+      throw wrapped;
     }
   }
 
   try {
-    return await callOpenAI(prompt);
+    return await runOpenAI(prompt);
   } catch (openaiErr) {
-    if (env.aiProvider === 'auto' && env.geminiApiKey) {
+    const openaiInfo =
+      openaiErr?._vinxaClassification || classifyProviderError('openai', openaiErr, env.openaiModel);
+    if (env.aiProvider === 'auto' && (env.geminiApiKey || typeof _geminiCaller === 'function')) {
       try {
-        return await callGeminiWithFallback(prompt);
+        return await runGemini(prompt);
       } catch (geminiErr) {
-        throw new Error(
-          `OpenAI failed (${summarizeProviderError(openaiErr)}); Gemini fallback failed (${summarizeProviderError(geminiErr)})`
-        );
+        const geminiInfo =
+          geminiErr?._vinxaClassification ||
+          classifyProviderError('gemini', geminiErr, env.geminiModel);
+        const err = new Error(`${openaiInfo.userMessage} | ${geminiInfo.userMessage}`);
+        err.providerDiagnostics = { openai: openaiInfo, gemini: geminiInfo };
+        throw err;
       }
     }
-    throw openaiErr;
+    const wrapped = new Error(openaiInfo.userMessage);
+    wrapped.providerDiagnostics = { openai: openaiInfo };
+    throw wrapped;
   }
 }
 
@@ -862,6 +1100,67 @@ Return valid JSON:
       citations,
       pagination,
       providerUsed: 'keyword-fallback',
+    };
+  }
+}
+
+/**
+ * Sends a minimal text-only Gemini request and returns sanitized diagnostics
+ * (without ever exposing API keys, tokens, or credentials).
+ */
+export async function runMinimalGeminiDiagnostic({ _generateContent = null } = {}) {
+  const endpointMode =
+    process.env.GOOGLE_GENAI_USE_VERTEXAI === 'true'
+      ? 'Vertex AI'
+      : 'Google AI Studio (generativelanguage.googleapis.com)';
+  const keyConfigured = Boolean(env.geminiApiKey);
+  if (!keyConfigured && typeof _generateContent !== 'function') {
+    return {
+      ok: false,
+      configured: false,
+      model: env.geminiModel,
+      endpointMode,
+      httpStatus: null,
+      category: 'missing_key',
+      userMessage: 'GEMINI_API_KEY is not configured on the server.',
+    };
+  }
+
+  try {
+    const ai =
+      typeof _generateContent === 'function' ? null : new GoogleGenAI({ apiKey: env.geminiApiKey });
+    const response = await withTimeout(
+      typeof _generateContent === 'function'
+        ? _generateContent({ model: env.geminiModel, prompt: 'Ping' })
+        : ai.models.generateContent({
+            model: env.geminiModel,
+            contents: 'Respond strictly with JSON: {"ok":true}',
+            config: { temperature: 0, responseMimeType: 'application/json' },
+          }),
+      AI_REQUEST_TIMEOUT_MS,
+      `Gemini diagnostic (${env.geminiModel})`
+    );
+    return {
+      ok: true,
+      configured: true,
+      model: env.geminiModel,
+      endpointMode,
+      httpStatus: 200,
+      category: 'success',
+      responseLength: String(response?.text || '').length,
+    };
+  } catch (err) {
+    const info = classifyProviderError('gemini', err, env.geminiModel);
+    return {
+      ok: false,
+      configured: keyConfigured,
+      model: env.geminiModel,
+      endpointMode,
+      httpStatus: info.httpStatus,
+      apiStatus: info.apiStatus,
+      category: info.category,
+      userMessage: info.userMessage,
+      sanitizedDetail: info.sanitizedDetail,
     };
   }
 }

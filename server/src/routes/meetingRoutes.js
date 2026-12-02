@@ -6,6 +6,7 @@ import { User } from '../models/User.js';
 import { requireAuth } from '../middleware/auth.js';
 import {
   generateMeetingNotes,
+  sanitizeProviderText,
   searchMeetingsWithAI,
   translateTranscriptSegments,
 } from '../services/aiService.js';
@@ -634,8 +635,12 @@ router.post('/:id/translate', async (req, res) => {
 
     return res.json({ translation: finalTranslation, meeting });
   } catch (err) {
-    console.error('[Meetings] Translation error:', err?.message || err);
-    return res.status(500).json({ error: `Translation failed: ${err.message}` });
+    const safeError = sanitizeProviderText(err?.message || 'Translation failed.');
+    console.error('[Meetings] Translation error:', safeError);
+    return res.status(500).json({
+      error: `Translation failed: ${safeError}`,
+      providerDiagnostics: err?.providerDiagnostics || null,
+    });
   }
 });
 
@@ -681,8 +686,22 @@ router.post('/:id/regenerate', async (req, res) => {
 
     return res.json({ meeting });
   } catch (err) {
-    console.error('[Meetings] Regenerate error:', err?.message || err);
-    return res.status(500).json({ error: `AI regeneration failed: ${err.message}` });
+    const safeError = sanitizeProviderText(err?.message || 'AI regeneration failed.');
+    console.error('[Meetings] Regenerate error:', safeError);
+
+    // Record failure details cleanly without overwriting existing transcript or notes
+    if (req.params.id && req.user?.id) {
+      await Meeting.updateOne(
+        { _id: req.params.id, ownerId: req.user.id },
+        { $set: { errorMessage: `AI regeneration failed: ${safeError}` } }
+      ).catch(() => {});
+    }
+
+    return res.status(500).json({
+      error: `AI regeneration failed: ${safeError}`,
+      providerDiagnostics: err?.providerDiagnostics || null,
+      preservedOriginalNotes: true,
+    });
   }
 });
 

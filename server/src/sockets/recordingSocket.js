@@ -8,7 +8,7 @@ import {
 } from '../config/languages.js';
 import { normalizeMeetingTemplate } from '../config/templates.js';
 import { DeepgramStreamSession } from '../services/sttService.js';
-import { generateMeetingNotes } from '../services/aiService.js';
+import { generateMeetingNotes, sanitizeProviderText } from '../services/aiService.js';
 
 const MAX_AUDIO_CHUNK_BYTES = 1024 * 1024; // 1 MB per chunk
 
@@ -641,9 +641,10 @@ export function registerRecordingSocket(io) {
             meeting: meeting.toObject(),
           });
         } catch (aiErr) {
-          console.error('[AI] Note generation error:', aiErr.message);
+          const safeMsg = sanitizeProviderText(aiErr?.message || 'AI processing error');
+          console.error('[AI] Note generation error:', safeMsg);
           meeting.status = 'completed';
-          meeting.errorMessage = `AI note generation failed: ${aiErr.message}`;
+          meeting.errorMessage = `AI note generation failed: ${safeMsg}`;
           meeting.notes = {
             summary:
               'Transcript saved, but AI summary generation encountered an error. You can retry from the meeting notes page.',

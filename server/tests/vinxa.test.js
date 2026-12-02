@@ -18,6 +18,11 @@ import {
   generateMeetingNotes,
   translateTranscriptSegments,
   searchMeetingsWithAI,
+  sanitizeProviderText,
+  classifyProviderError,
+  callGeminiWithFallback,
+  callConfiguredModel,
+  runMinimalGeminiDiagnostic,
 } from '../src/services/aiService.js';
 import {
   TRANSCRIPT_LANGUAGES,
@@ -641,4 +646,106 @@ test('Phase 3: searchMeetingsWithAI paginates all matches, handles recency & zer
   const noEvidence = await searchMeetingsWithAI('Did we finalize Mars colonization?', sampleMeetings);
   assert.equal(noEvidence.matches.length, 0);
   assert.match(noEvidence.answer, /No supporting evidence/i);
+});
+
+test('AI provider diagnostics sanitize keys, classify location/credit errors, and avoid futile retries', async () => {
+  const secretLeak = sanitizeProviderText(
+    'Failed with key AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz12345 and sk-proj-AbCdEfGhIjKlMnOpQrStUv'
+  );
+  assert.equal(secretLeak.includes('AIzaSy'), false);
+  assert.equal(secretLeak.includes('sk-proj-'), false);
+  assert.match(secretLeak, /\[REDACTED_KEY\]/);
+
+  const locErr = Object.assign(
+    new Error(
+      '{"error":{"code":400,"message":"User location is not supported for the API use.","status":"FAILED_PRECONDITION"}}'
+    ),
+    { status: 400 }
+  );
+  const locClass = classifyProviderError('gemini', locErr, 'gemini-3.5-flash-lite');
+  assert.equal(locClass.category, 'location_restricted');
+  assert.equal(locClass.httpStatus, 400);
+  assert.equal(locClass.apiStatus, 'FAILED_PRECONDITION');
+  assert.equal(locClass.retryOtherModels, false);
+
+  const keyClass = classifyProviderError('gemini', Object.assign(new Error('API_KEY_INVALID'), { status: 400 }), 'gemini-3.5-flash-lite');
+  assert.equal(keyClass.category, 'invalid_key');
+  assert.equal(keyClass.retryOtherModels, false);
+
+  const quotaClass = classifyProviderError('gemini', Object.assign(new Error('RESOURCE_EXHAUSTED quota exceeded'), { status: 429 }), 'gemini-3.5-flash-lite');
+  assert.equal(quotaClass.category, 'quota_exceeded');
+  assert.equal(quotaClass.retryOtherModels, false);
+
+  const modelClass = classifyProviderError('gemini', Object.assign(new Error('Model not found'), { status: 404 }), 'gemini-3.5-flash-lite');
+  assert.equal(modelClass.category, 'model_error');
+  assert.equal(modelClass.retryOtherModels, true);
+
+  const openaiCreditErr = Object.assign(
+    new Error('429 You have no credits remaining. Add credits at billing.'),
+    { status: 429, code: 'credit_balance_exhausted' }
+  );
+  const creditClass = classifyProviderError('openai', openaiCreditErr, 'gpt-4o-mini');
+  assert.equal(creditClass.category, 'insufficient_credits');
+  assert.equal(creditClass.httpStatus, 429);
+
+  // Location restriction must short-circuit Gemini candidate loop (1 attempt instead of 7+)
+  let geminiCalls = 0;
+  await assert.rejects(
+    () =>
+      callGeminiWithFallback('Hello', {
+        _generateContent: async () => {
+          geminiCalls += 1;
+          throw locErr;
+        },
+      }),
+    /User location is not supported/
+  );
+  assert.equal(geminiCalls, 1);
+
+  // Transient 503 MUST fall through to the next Gemini candidate and succeed
+  let transientCalls = 0;
+  const recovered = await callGeminiWithFallback('Hello', {
+    _generateContent: async ({ model }) => {
+      transientCalls += 1;
+      if (transientCalls === 1) {
+        throw Object.assign(new Error('503 UNAVAILABLE'), { status: 503 });
+      }
+      return { text: JSON.stringify({ model }) };
+    },
+  });
+  assert.equal(transientCalls, 2);
+  assert.match(recovered.providerUsed, /^gemini:/);
+
+  // Combined failure message surfaces exact causes for BOTH Gemini & OpenAI fallback
+  await assert.rejects(
+    () =>
+      callConfiguredModel('Hello', {
+        _geminiCaller: async () => {
+          const e = Object.assign(new Error(locErr.message), { status: 400 });
+          e._vinxaClassification = locClass;
+          throw e;
+        },
+        _openaiCaller: async () => {
+          const e = Object.assign(new Error(openaiCreditErr.message), { status: 429 });
+          e._vinxaClassification = creditClass;
+          throw e;
+        },
+      }),
+    (err) => {
+      assert.match(err.message, /FAILED_PRECONDITION/);
+      assert.match(err.message, /User location is not supported/);
+      assert.match(err.message, /no credits remaining/i);
+      return true;
+    }
+  );
+
+  // Diagnostic wrapper captures sanitized FAILED_PRECONDITION status
+  const diag = await runMinimalGeminiDiagnostic({
+    _generateContent: async () => {
+      throw locErr;
+    },
+  });
+  assert.equal(diag.ok, false);
+  assert.equal(diag.httpStatus, 400);
+  assert.equal(diag.category, 'location_restricted');
 });
