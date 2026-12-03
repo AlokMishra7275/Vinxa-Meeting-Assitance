@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
   Save,
   Loader2,
@@ -10,6 +11,10 @@ import {
   FlaskConical,
   Sun,
   Moon,
+  Link2,
+  Unlink,
+  ExternalLink,
+  AlertTriangle,
 } from 'lucide-react';
 import { api } from '../services/api.js';
 import { useAuth } from '../context/AuthContext.jsx';
@@ -49,6 +54,13 @@ export function SettingsPage() {
   const [savedBanner, setSavedBanner] = useState(false);
   const [errorBanner, setErrorBanner] = useState('');
   const [health, setHealth] = useState(null);
+  const [searchParams, setSearchParams] = useSearchParams();
+
+  // Jira Cloud OAuth state (tokens never leave backend)
+  const [jiraStatus, setJiraStatus] = useState(null);
+  const [jiraLoading, setJiraLoading] = useState(true);
+  const [jiraBusy, setJiraBusy] = useState(false);
+  const [jiraNotice, setJiraNotice] = useState({ type: '', text: '' });
 
   // Webhook integrations state (secrets are never returned by backend)
   const [webhooks, setWebhooks] = useState([]);
@@ -67,6 +79,15 @@ export function SettingsPage() {
   const [hookMsg, setHookMsg] = useState('');
   const [testingHookId, setTestingHookId] = useState(null);
 
+  const loadJiraStatus = () => {
+    setJiraLoading(true);
+    return api
+      .get('/jira/status')
+      .then(({ data }) => setJiraStatus(data))
+      .catch(() => setJiraStatus(null))
+      .finally(() => setJiraLoading(false));
+  };
+
   useEffect(() => {
     api
       .get('/health')
@@ -76,7 +97,84 @@ export function SettingsPage() {
       .get('/webhooks')
       .then(({ data }) => setWebhooks(data.webhooks || []))
       .catch(() => setWebhooks([]));
+    loadJiraStatus();
   }, []);
+
+  useEffect(() => {
+    const jiraResult = searchParams.get('jira');
+    if (!jiraResult) return;
+
+    if (jiraResult === 'connected') {
+      setJiraNotice({
+        type: 'success',
+        text: 'Jira Cloud connected securely. Tokens are encrypted on the server.',
+      });
+      loadJiraStatus();
+    } else if (jiraResult === 'error') {
+      setJiraNotice({
+        type: 'error',
+        text:
+          searchParams.get('message') ||
+          'Jira authorization could not be completed. Please try again.',
+      });
+    }
+
+    const next = new URLSearchParams(searchParams);
+    next.delete('jira');
+    next.delete('message');
+    setSearchParams(next, { replace: true });
+  }, [searchParams, setSearchParams]);
+
+  const handleConnectJira = async () => {
+    setJiraBusy(true);
+    setJiraNotice({ type: '', text: '' });
+    try {
+      const returnOrigin = encodeURIComponent(window.location.origin);
+      const { data } = await api.get(`/jira/connect?returnOrigin=${returnOrigin}`);
+      if (!data?.authorizeUrl) {
+        throw new Error('Did not receive Atlassian authorization URL.');
+      }
+      window.location.assign(data.authorizeUrl);
+    } catch (err) {
+      setJiraNotice({
+        type: 'error',
+        text: err.response?.data?.error || err.message || 'Unable to start Jira Cloud OAuth.',
+      });
+      setJiraBusy(false);
+    }
+  };
+
+  const handleDisconnectJira = async () => {
+    setJiraBusy(true);
+    setJiraNotice({ type: '', text: '' });
+    try {
+      await api.post('/jira/disconnect');
+      setJiraStatus((prev) => ({
+        ...(prev || {}),
+        connected: false,
+        needsReauth: false,
+        cloudId: null,
+        siteName: '',
+        siteUrl: '',
+        avatarUrl: '',
+        sites: [],
+        account: null,
+        scopes: [],
+        lastError: '',
+      }));
+      setJiraNotice({
+        type: 'success',
+        text: 'Jira Cloud disconnected and stored credentials removed.',
+      });
+    } catch (err) {
+      setJiraNotice({
+        type: 'error',
+        text: err.response?.data?.error || 'Failed to disconnect Jira Cloud.',
+      });
+    } finally {
+      setJiraBusy(false);
+    }
+  };
 
   const handleUiLangChange = (val) => {
     setSelectedUiLang(val);
@@ -389,6 +487,164 @@ export function SettingsPage() {
           </div>
         ) : (
           <p className="text-xs text-slate-500">{t('settings.checkingHealth')}</p>
+        )}
+      </div>
+
+      {/* Jira Cloud OAuth Integration (Phase 1) */}
+      <div
+        data-testid="jira-integration-card"
+        className="p-6 rounded-2xl bg-[#0e1422] border border-white/[0.08] space-y-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-sm font-semibold text-white">
+            <Link2 className="w-4 h-4 text-indigo-400" />
+            Jira Cloud Integration
+          </div>
+          {jiraLoading ? (
+            <span className="inline-flex items-center gap-1.5 text-xs text-slate-400">
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              Checking status...
+            </span>
+          ) : jiraStatus?.connected && !jiraStatus?.needsReauth ? (
+            <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-[11px] font-medium text-emerald-300">
+              Connected
+            </span>
+          ) : jiraStatus?.needsReauth ? (
+            <span className="px-2.5 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/30 text-[11px] font-medium text-amber-300">
+              Reconnect Required
+            </span>
+          ) : jiraStatus?.configured === false ? (
+            <span className="px-2.5 py-0.5 rounded-full bg-slate-500/15 border border-white/[0.1] text-[11px] font-medium text-slate-300">
+              Not Configured on Server
+            </span>
+          ) : (
+            <span className="px-2.5 py-0.5 rounded-full bg-white/[0.06] border border-white/[0.1] text-[11px] font-medium text-slate-300">
+              Not Connected
+            </span>
+          )}
+        </div>
+
+        <p className="text-xs text-slate-400 leading-relaxed">
+          Connect your Atlassian Jira Cloud workspace securely via OAuth 2.0 (3LO). Access and rotating refresh tokens remain AES-256-GCM encrypted on the server and are never exposed to the browser.
+        </p>
+
+        {jiraNotice.text && (
+          <div
+            role="status"
+            className={`p-3 rounded-lg border text-xs flex items-center gap-2 ${
+              jiraNotice.type === 'error'
+                ? 'bg-rose-500/10 border-rose-500/25 text-rose-200'
+                : 'bg-emerald-500/10 border-emerald-500/25 text-emerald-200'
+            }`}
+          >
+            {jiraNotice.type === 'error' ? (
+              <AlertTriangle className="w-4 h-4 shrink-0 text-rose-400" />
+            ) : (
+              <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-400" />
+            )}
+            <span>{jiraNotice.text}</span>
+          </div>
+        )}
+
+        {jiraStatus?.connected ? (
+          <div className="p-4 rounded-xl bg-[#090d16] border border-white/[0.07] space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-1 min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-sm font-semibold text-white truncate">
+                    {jiraStatus.siteName || 'Jira Cloud Workspace'}
+                  </span>
+                  {jiraStatus.cloudId && (
+                    <span className="px-2 py-0.5 rounded bg-indigo-500/10 border border-indigo-500/25 text-[10px] font-mono text-indigo-300">
+                      Cloud ID: {jiraStatus.cloudId}
+                    </span>
+                  )}
+                </div>
+                {jiraStatus.siteUrl && (
+                  <a
+                    href={jiraStatus.siteUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-xs text-indigo-300 hover:text-indigo-200 break-all"
+                  >
+                    <span>{jiraStatus.siteUrl}</span>
+                    <ExternalLink className="w-3 h-3 shrink-0" />
+                  </a>
+                )}
+                {(jiraStatus.account?.name || jiraStatus.account?.email) && (
+                  <p className="text-[11px] text-slate-400">
+                    Authorized as{' '}
+                    <span className="text-slate-200">
+                      {jiraStatus.account.name || jiraStatus.account.email}
+                    </span>
+                    {jiraStatus.account.name && jiraStatus.account.email
+                      ? ` (${jiraStatus.account.email})`
+                      : ''}
+                  </p>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                {jiraStatus.needsReauth && (
+                  <button
+                    type="button"
+                    disabled={jiraBusy || jiraStatus?.configured === false}
+                    onClick={handleConnectJira}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium cursor-pointer disabled:opacity-50"
+                  >
+                    {jiraBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Link2 className="w-3.5 h-3.5" />}
+                    Reconnect
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={jiraBusy}
+                  onClick={handleDisconnectJira}
+                  data-testid="jira-disconnect-btn"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/25 text-rose-200 text-xs font-medium cursor-pointer disabled:opacity-50"
+                >
+                  {jiraBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Unlink className="w-3.5 h-3.5" />}
+                  Disconnect
+                </button>
+              </div>
+            </div>
+
+            {jiraStatus.scopes?.length > 0 && (
+              <div className="pt-2 border-t border-white/[0.06] flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] text-slate-400 mr-1">Scopes:</span>
+                {jiraStatus.scopes.map((scope) => (
+                  <span
+                    key={scope}
+                    className="px-2 py-0.5 rounded bg-white/[0.05] text-[10px] font-mono text-slate-300"
+                  >
+                    {scope}
+                  </span>
+                ))}
+              </div>
+            )}
+
+            {jiraStatus.lastError && (
+              <p className="text-[11px] text-amber-300">{jiraStatus.lastError}</p>
+            )}
+          </div>
+        ) : (
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+            <span className="text-xs text-slate-400">
+              {jiraStatus?.configured === false
+                ? 'Set JIRA_CLIENT_ID, JIRA_CLIENT_SECRET, JIRA_REDIRECT_URI, and JIRA_TOKEN_ENCRYPTION_KEY on the backend to enable Jira OAuth.'
+                : 'Authorize Vinxa to view your Jira Cloud sites and prepare action-item sync.'}
+            </span>
+            <button
+              type="button"
+              disabled={jiraBusy || jiraLoading || jiraStatus?.configured === false}
+              onClick={handleConnectJira}
+              data-testid="jira-connect-btn"
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              {jiraBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Link2 className="w-3.5 h-3.5" />}
+              Connect Jira Cloud
+            </button>
+          </div>
         )}
       </div>
 

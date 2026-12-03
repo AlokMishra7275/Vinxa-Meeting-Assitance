@@ -14,6 +14,7 @@ import shareRoutes from './routes/shareRoutes.js';
 import healthRoutes from './routes/healthRoutes.js';
 import webhookRoutes from './routes/webhookRoutes.js';
 import chatRoutes from './routes/chatRoutes.js';
+import jiraRoutes from './routes/jiraRoutes.js';
 
 const allowedOriginSet = new Set(env.clientOrigins);
 
@@ -79,6 +80,7 @@ export function createApp() {
   app.use('/api/webhooks', webhookRoutes);
   app.use('/api/share', shareRoutes);
   app.use('/api/chat', chatRoutes);
+  app.use('/api/jira', jiraRoutes);
 
   app.use((req, res) => {
     res.status(404).json({ error: 'API endpoint not found.' });

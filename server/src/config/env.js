@@ -80,10 +80,15 @@ export const env = {
   port: Number(process.env.PORT) || 5000,
   nodeEnv: process.env.NODE_ENV || 'development',
   clientOrigins: rawOrigins,
+  clientPrimaryUrl: configuredOrigins[0] || DEFAULT_ALLOWED_ORIGINS[0],
   mongoUri: process.env.MONGODB_URI || '',
   jwtSecret: process.env.JWT_SECRET || (process.env.NODE_ENV === 'production' ? '' : 'vinxa-dev-only-insecure-secret-change-me'),
   jwtExpiresIn: process.env.JWT_EXPIRES_IN || '7d',
   webhookEncryptionKey: process.env.WEBHOOK_ENCRYPTION_KEY || '',
+  jiraClientId: String(process.env.JIRA_CLIENT_ID || '').trim(),
+  jiraClientSecret: String(process.env.JIRA_CLIENT_SECRET || '').trim(),
+  jiraRedirectUri: String(process.env.JIRA_REDIRECT_URI || '').trim(),
+  jiraTokenEncryptionKey: String(process.env.JIRA_TOKEN_ENCRYPTION_KEY || '').trim(),
   deepgramApiKey: process.env.DEEPGRAM_API_KEY || '',
   aiProvider: (process.env.AI_PROVIDER || 'auto').toLowerCase(),
   geminiApiKey: process.env.GEMINI_API_KEY || '',
@@ -120,5 +125,11 @@ export function getProviderReadiness() {
     geminiModel: env.geminiModel,
     geminiFallbackModels: env.geminiFallbackModels,
     openaiModel: env.openaiModel,
+    jiraOAuthConfigured: Boolean(
+      env.jiraClientId &&
+        env.jiraClientSecret &&
+        env.jiraRedirectUri &&
+        env.jiraTokenEncryptionKey
+    ),
   };
 }
