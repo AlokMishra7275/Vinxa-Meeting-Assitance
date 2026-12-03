@@ -40,7 +40,7 @@ const TEST_JWK = {
 const TEST_GOOGLE_CONFIG = {
   clientId: 'test-google-client-id.apps.googleusercontent.com',
   clientSecret: 'test-google-client-secret-xyz-12345',
-  redirectUri: 'https://vinxa-server.onrender.com/api/auth/google/callback',
+  redirectUri: 'https://vinxa-meeting-assitance.onrender.com/api/auth/google/callback',
   clientOrigins: ['https://client-three-flame-75.vercel.app', 'http://localhost:5173'],
   clientPrimaryUrl: 'https://client-three-flame-75.vercel.app',
 };
@@ -421,7 +421,7 @@ test('Google OAuth CSRF/State, Cancellation, Handoff Exchange, and JWT Session I
     const okState = loc2.searchParams.get('state');
     currentNonceForMockFetch = loc2.searchParams.get('nonce');
     const authRedirectUri = loc2.searchParams.get('redirect_uri');
-    assert.equal(authRedirectUri, 'https://vinxa-server.onrender.com/api/auth/google/callback');
+    assert.equal(authRedirectUri, 'https://vinxa-meeting-assitance.onrender.com/api/auth/google/callback');
 
     const okCb = await fetch(
       `${baseUrl}/api/auth/google/callback?code=code-valid-new-user&state=${encodeURIComponent(okState)}`,
@@ -496,16 +496,16 @@ test('Google OAuth CSRF/State, Cancellation, Handoff Exchange, and JWT Session I
 
 test('Google Redirect URI Normalization: strips quotes/trailing slashes, enforces HTTPS in production, and rejects invalid paths', async () => {
   assert.equal(
-    normalizeGoogleRedirectUri('  "https://vinxa-server.onrender.com/api/auth/google/callback/"  ', {
+    normalizeGoogleRedirectUri('  "https://vinxa-meeting-assitance.onrender.com/api/auth/google/callback/"  ', {
       isProduction: true,
     }),
-    'https://vinxa-server.onrender.com/api/auth/google/callback'
+    'https://vinxa-meeting-assitance.onrender.com/api/auth/google/callback'
   );
   assert.equal(
-    normalizeGoogleRedirectUri('http://vinxa-server.onrender.com/api/auth/google/callback/', {
+    normalizeGoogleRedirectUri('http://vinxa-meeting-assitance.onrender.com/api/auth/google/callback/', {
       isProduction: true,
     }),
-    'https://vinxa-server.onrender.com/api/auth/google/callback'
+    'https://vinxa-meeting-assitance.onrender.com/api/auth/google/callback'
   );
   assert.equal(
     normalizeGoogleRedirectUri('http://localhost:5000/api/auth/google/callback/', {
@@ -514,7 +514,7 @@ test('Google Redirect URI Normalization: strips quotes/trailing slashes, enforce
     'http://localhost:5000/api/auth/google/callback'
   );
   assert.equal(
-    normalizeGoogleRedirectUri('https://vinxa-server.onrender.com/wrong/callback', {
+    normalizeGoogleRedirectUri('https://vinxa-meeting-assitance.onrender.com/wrong/callback', {
       isProduction: true,
     }),
     ''
@@ -523,18 +523,18 @@ test('Google Redirect URI Normalization: strips quotes/trailing slashes, enforce
   const messyConfig = getGoogleOAuthConfig({
     clientId: '  "my-client-id.apps.googleusercontent.com"  ',
     clientSecret: ' "secret-val" ',
-    redirectUri: 'http://vinxa-server.onrender.com/api/auth/google/callback/',
+    redirectUri: 'http://vinxa-meeting-assitance.onrender.com/api/auth/google/callback/',
     isProduction: true,
   });
   assert.equal(messyConfig.clientId, 'my-client-id.apps.googleusercontent.com');
   assert.equal(messyConfig.clientSecret, 'secret-val');
-  assert.equal(messyConfig.redirectUri, 'https://vinxa-server.onrender.com/api/auth/google/callback');
+  assert.equal(messyConfig.redirectUri, 'https://vinxa-meeting-assitance.onrender.com/api/auth/google/callback');
   assert.equal(isGoogleOAuthConfigured(messyConfig), true);
 
   const badPathConfig = getGoogleOAuthConfig({
     clientId: 'my-client-id',
     clientSecret: 'my-secret',
-    redirectUri: 'https://vinxa-server.onrender.com/api/auth/wrong',
+    redirectUri: 'https://vinxa-meeting-assitance.onrender.com/api/auth/wrong',
     isProduction: true,
   });
   assert.equal(isGoogleOAuthConfigured(badPathConfig), false);
@@ -548,7 +548,7 @@ test('Google Redirect URI Normalization: strips quotes/trailing slashes, enforce
     assert.equal(provJson.google, true);
     assert.equal(
       provJson.googleRedirectUri,
-      'https://vinxa-server.onrender.com/api/auth/google/callback'
+      'https://vinxa-meeting-assitance.onrender.com/api/auth/google/callback'
     );
     assert.equal(JSON.stringify(provJson).includes('secret-val'), false);
   });

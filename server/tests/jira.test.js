@@ -25,7 +25,7 @@ import { createJiraRouter } from '../src/routes/jiraRoutes.js';
 const TEST_CONFIG = {
   clientId: 'test-jira-client-id',
   clientSecret: 'super-secret-atlassian-client-secret-value',
-  redirectUri: 'https://vinxa-server.onrender.com/api/jira/oauth/callback',
+  redirectUri: 'https://vinxa-meeting-assitance.onrender.com/api/jira/oauth/callback',
   tokenEncryptionKey: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
   clientOrigins: ['https://client-three-flame-75.vercel.app', 'http://localhost:5173'],
   clientPrimaryUrl: 'https://client-three-flame-75.vercel.app',
