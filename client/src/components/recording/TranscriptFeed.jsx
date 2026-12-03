@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDownCircle, Pause, Play, MessageSquareText } from 'lucide-react';
 import { getSpeakerColor } from '../../utils/formatters.js';
+import { formatLanguageDisplay } from '../../utils/languages.js';
 import { useI18n } from '../../context/I18nContext.jsx';
 
-const normalizeSegLang = (lang) => String(lang || '').trim().toLowerCase();
+const normalizeSegLang = (lang) => String(lang || '').trim().toLowerCase().split('-')[0];
 
 export function TranscriptFeed({
   segments = [],
@@ -14,20 +15,27 @@ export function TranscriptFeed({
 }) {
   const { t } = useI18n();
   const [autoScroll, setAutoScroll] = useState(defaultAutoScroll);
-  const [languageFilter, setLanguageFilter] = useState('all'); // all | hi | en | other
+  const [languageFilter, setLanguageFilter] = useState('all');
   const bottomRef = useRef(null);
+
+  const detectedLanguageCodes = useMemo(() => {
+    const seen = new Set();
+    for (const seg of segments) {
+      const code = normalizeSegLang(seg?.language);
+      if (code) seen.add(code);
+    }
+    return Array.from(seen);
+  }, [segments]);
+
+  useEffect(() => {
+    if (languageFilter !== 'all' && !detectedLanguageCodes.includes(languageFilter)) {
+      setLanguageFilter('all');
+    }
+  }, [detectedLanguageCodes, languageFilter]);
 
   const visibleSegments = useMemo(() => {
     if (languageFilter === 'all') return segments;
-    return segments.filter((seg) => {
-      const code = normalizeSegLang(seg?.language);
-      if (!code) return false;
-      const isHindi = code === 'hi' || code.startsWith('hi-');
-      const isEnglish = code === 'en' || code.startsWith('en-');
-      if (languageFilter === 'hi') return isHindi;
-      if (languageFilter === 'en') return isEnglish;
-      return !isHindi && !isEnglish;
-    });
+    return segments.filter((seg) => normalizeSegLang(seg?.language) === languageFilter);
   }, [segments, languageFilter]);
 
   useEffect(() => {
@@ -36,12 +44,16 @@ export function TranscriptFeed({
     }
   }, [segments.length, interimSegment?.text, autoScroll]);
 
-  const filterOptions = [
-    { id: 'all', label: t('record.filterAll') },
-    { id: 'hi', label: t('record.filterHindi') },
-    { id: 'en', label: t('record.filterEnglish') },
-    { id: 'other', label: t('record.filterOther') },
-  ];
+  const filterOptions = useMemo(
+    () => [
+      { id: 'all', label: t('record.filterAll') },
+      ...detectedLanguageCodes.map((code) => ({
+        id: code,
+        label: formatLanguageDisplay(code, code.toUpperCase()),
+      })),
+    ],
+    [detectedLanguageCodes, t]
+  );
 
   return (
     <div className="flex flex-col h-[460px] rounded-xl bg-[#0c111d] border border-white/[0.08] overflow-hidden">

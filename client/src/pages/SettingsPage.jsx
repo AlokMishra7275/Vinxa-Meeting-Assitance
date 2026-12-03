@@ -34,7 +34,7 @@ export function SettingsPage() {
     user?.preferences?.defaultAudioSource || 'microphone'
   );
   const [defaultTranscriptLanguage, setDefaultTranscriptLanguage] = useState(
-    user?.preferences?.defaultTranscriptLanguage || 'en'
+    user?.preferences?.defaultTranscriptLanguage || 'auto'
   );
   const [defaultOutputLanguage, setDefaultOutputLanguage] = useState(
     user?.preferences?.defaultOutputLanguage || 'same'

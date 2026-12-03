@@ -48,7 +48,11 @@ const userSchema = new mongoose.Schema(
       },
       defaultTranscriptLanguage: {
         type: String,
-        default: 'en',
+        default: 'auto',
+      },
+      explicitTranscriptLanguage: {
+        type: Boolean,
+        default: false,
       },
       defaultOutputLanguage: {
         type: String,

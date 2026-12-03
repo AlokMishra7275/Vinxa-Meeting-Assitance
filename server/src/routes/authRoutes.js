@@ -5,6 +5,7 @@ import {
   INTERFACE_LANGUAGES,
   normalizeOutputLanguage,
   normalizeTranscriptLanguage,
+  resolveEffectiveUserPreferences,
 } from '../config/languages.js';
 
 const router = Router();
@@ -22,7 +23,7 @@ function sanitizeUser(user) {
     id: String(user._id),
     name: user.name,
     email: user.email,
-    preferences: user.preferences || {},
+    preferences: resolveEffectiveUserPreferences(user.preferences || {}),
     createdAt: user.createdAt,
   };
 }
@@ -138,6 +139,7 @@ router.patch('/preferences', requireAuth, async (req, res) => {
       updates['preferences.defaultTranscriptLanguage'] = normalizeTranscriptLanguage(
         defaultTranscriptLanguage
       );
+      updates['preferences.explicitTranscriptLanguage'] = true;
     }
     if (typeof defaultOutputLanguage === 'string') {
       updates['preferences.defaultOutputLanguage'] = normalizeOutputLanguage(defaultOutputLanguage);

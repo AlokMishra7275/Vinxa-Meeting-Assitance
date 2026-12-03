@@ -2,6 +2,7 @@ import jwt from 'jsonwebtoken';
 import { env } from '../config/env.js';
 import { isDatabaseConnected } from '../config/db.js';
 import { User } from '../models/User.js';
+import { resolveEffectiveUserPreferences } from '../config/languages.js';
 
 export function signAuthToken(user) {
   if (!env.jwtSecret) {
@@ -59,7 +60,7 @@ export async function requireAuth(req, res, next) {
       id: String(user._id),
       name: user.name,
       email: user.email,
-      preferences: user.preferences || {},
+      preferences: resolveEffectiveUserPreferences(user.preferences || {}),
     };
     return next();
   } catch (err) {

@@ -544,7 +544,7 @@ export function MeetingNotesPage() {
             <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-white/[0.04] border border-white/[0.08] text-slate-300">
               <Languages className="w-3 h-3 text-indigo-400" />
               {t('notes.transcriptLanguageBadge', {
-                lang: formatLanguageDisplay(meeting.transcriptLanguage || 'en'),
+                lang: formatLanguageDisplay(meeting.transcriptLanguage || 'auto'),
               })}
             </span>
             {meeting.recordingLanguageMode && (
@@ -566,7 +566,7 @@ export function MeetingNotesPage() {
                     notes.outputLanguage && notes.outputLanguage !== 'same'
                       ? notes.outputLanguage
                       : meeting.outputLanguage === 'same'
-                        ? meeting.transcriptLanguage || 'en'
+                        ? meeting.transcriptLanguage || 'auto'
                         : meeting.outputLanguage
                   ),
                 })}

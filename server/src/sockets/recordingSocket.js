@@ -69,7 +69,7 @@ export function registerRecordingSocket(io) {
       meetingId: sessionState.meetingId,
       timeOffsetSeconds,
       mimeType,
-      language: sessionState.transcriptLanguage || 'en',
+      language: sessionState.transcriptLanguage || 'auto',
       onStatus: (status, meta) => {
         socket.emit('stt-status', { status, ...meta });
       },
@@ -177,7 +177,7 @@ export function registerRecordingSocket(io) {
           clientSessionId = null,
           title = 'Untitled Meeting',
           audioSource = 'microphone',
-          transcriptLanguage = 'en',
+          transcriptLanguage = 'auto',
           outputLanguage = 'same',
           template = 'general',
           timeOffsetSeconds = 0,
@@ -678,7 +678,7 @@ export function registerRecordingSocket(io) {
 
         try {
           const generatedNotes = await generateMeetingNotes(mergedTranscript, meeting.title, {
-            transcriptLanguage: meeting.transcriptLanguage || 'en',
+            transcriptLanguage: meeting.transcriptLanguage || 'auto',
             outputLanguage: meeting.outputLanguage || 'same',
             template: meeting.template || 'general',
           });

@@ -43,6 +43,7 @@ export function RecordWorkspacePage() {
     audioSource,
     setAudioSource,
     transcriptLanguage,
+    detectedLanguages,
     outputLanguage,
     template,
     setTemplate,
@@ -420,12 +421,26 @@ export function RecordWorkspacePage() {
                 <Languages className="w-3.5 h-3.5 text-indigo-400" />
                 {t('record.speechLanguage')}
               </label>
-              <span className="px-2 py-0.5 rounded bg-indigo-500/15 border border-indigo-500/25 text-[10px] font-medium text-indigo-200">
+              <span
+                data-testid="language-mode-badge"
+                className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded text-[10px] font-medium border ${
+                  selectedTxLangMeta?.recordingMode === 'auto'
+                    ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-200'
+                    : 'bg-indigo-500/15 border-indigo-500/25 text-indigo-200'
+                }`}
+              >
+                {selectedTxLangMeta?.recordingMode === 'auto' && (
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full bg-emerald-400 ${
+                      status === RECORDING_STATES.RECORDING ? 'animate-pulse' : ''
+                    }`}
+                  />
+                )}
                 {selectedTxLangMeta?.recordingMode === 'mixed'
                   ? t('record.modeMixed')
                   : selectedTxLangMeta?.recordingMode === 'auto'
-                    ? t('record.modeAuto')
-                    : t('record.modeSingle')}
+                    ? 'Auto-Detect Active'
+                    : `${t('record.modeSingle')}: ${selectedTxLangMeta.label}`}
               </span>
             </div>
             <select
@@ -598,7 +613,14 @@ export function RecordWorkspacePage() {
               </span>
               <span>
                 {t('record.languageLabel')}{' '}
-                <strong className="text-indigo-300">{selectedTxLangMeta.label}</strong>
+                <strong className="text-indigo-300" data-testid="active-language-display">
+                  {selectedTxLangMeta.label}
+                </strong>
+                {transcriptLanguage === 'auto' && (
+                  <span className="ml-1.5 text-[11px] text-emerald-300">
+                    (Auto-Detect{detectedLanguages.length > 0 ? `: ${detectedLanguages.map((c) => c.toUpperCase()).join(', ')}` : ''})
+                  </span>
+                )}
               </span>
               {sourceInfo.tabLabel && (
                 <span>

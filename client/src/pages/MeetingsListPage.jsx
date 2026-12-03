@@ -273,7 +273,7 @@ export function MeetingsListPage() {
                     </span>
                   )}
                   <span className="px-2 py-0.5 rounded bg-indigo-500/10 text-[11px] text-indigo-200 border border-indigo-500/20">
-                    {formatLanguageDisplay(m.transcriptLanguage || 'en')}
+                    {formatLanguageDisplay(m.transcriptLanguage || 'auto')}
                   </span>
                 </div>
                 {m.notes?.summary && (

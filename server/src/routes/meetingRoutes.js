@@ -53,7 +53,7 @@ function computeAnalytics(allMeetings) {
       byDay.set(dayKey, entry);
     }
 
-    const lang = m.transcriptLanguage || 'en';
+    const lang = m.transcriptLanguage || 'auto';
     langCounts.set(lang, (langCounts.get(lang) || 0) + 1);
   }
 
@@ -700,7 +700,7 @@ router.post('/:id/regenerate', async (req, res) => {
       .map((h) => (typeof h.toObject === 'function' ? h.toObject() : h));
 
     const generated = await generateMeetingNotes(meeting.transcript || [], meeting.title, {
-      transcriptLanguage: meeting.transcriptLanguage || 'en',
+      transcriptLanguage: meeting.transcriptLanguage || 'auto',
       outputLanguage: requestedOutputLanguage,
       template: requestedTemplate,
     });

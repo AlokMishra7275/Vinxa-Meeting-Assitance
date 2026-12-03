@@ -1,11 +1,23 @@
 /**
  * Supported Vinxa transcription, AI output, and UI languages.
- * Deepgram streaming capabilities are mapped explicitly to Nova-3 so
- * regional Indian languages (bn, ta, te, mr, gu, kn, ml, pa, ur) and
- * Nova-3 multilingual code-switching (multi) work reliably.
+ * All listed transcription codes are verified against Deepgram Nova-3 live streaming.
+ * Auto-Detect uses Deepgram Nova-3 live multilingual mode (`multi`), because
+ * `detect_language=true` is batch-only in Deepgram and rejected on live WebSocket streams.
  */
 
 export const TRANSCRIPT_LANGUAGES = [
+  {
+    code: 'auto',
+    label: 'Auto-Detect',
+    nativeLabel: 'Multilingual',
+    recordingMode: 'auto',
+    deepgramLanguage: 'multi',
+    deepgramModel: 'nova-3',
+    multilingual: true,
+    supported: true,
+    note: 'Auto-Detect Active: Uses Deepgram Nova-3 multilingual streaming (multi) to automatically recognize and transcribe spoken languages in real time.',
+    aiLanguageInstruction: 'the primary language used in the transcript',
+  },
   {
     code: 'en',
     label: 'English',
@@ -37,21 +49,97 @@ export const TRANSCRIPT_LANGUAGES = [
     deepgramModel: 'nova-3',
     multilingual: true,
     supported: true,
-    note: 'Mixed-Language Mode: Uses Deepgram Nova-3 multilingual code-switching (multi) for Hindi-English speech without auto-translation.',
+    note: 'Mixed-Language Mode: Uses Deepgram Nova-3 multilingual code-switching (multi) for mixed Hindi-English speech without auto-translation.',
     aiLanguageInstruction:
       'Hinglish (natural Hindi-English mix as spoken in Indian workplace conversations, preserving technical terms)',
   },
   {
-    code: 'auto',
-    label: 'Auto Detect (Multilingual)',
-    nativeLabel: 'Auto Detect',
-    recordingMode: 'auto',
-    deepgramLanguage: 'multi',
+    code: 'es',
+    label: 'Spanish',
+    nativeLabel: 'Español',
+    recordingMode: 'single',
+    deepgramLanguage: 'es',
     deepgramModel: 'nova-3',
-    multilingual: true,
+    multilingual: false,
     supported: true,
-    note: 'Automatic Multilingual Mode: Deepgram does not support detect_language=true for live streaming (batch-only). Uses Nova-3 live multilingual mode (multi), which works best for English, Hindi & supported multilingual pairs; choose regional Indian languages in Single Language mode for highest accuracy.',
-    aiLanguageInstruction: 'the primary language used in the transcript',
+    aiLanguageInstruction: 'Spanish',
+  },
+  {
+    code: 'fr',
+    label: 'French',
+    nativeLabel: 'Français',
+    recordingMode: 'single',
+    deepgramLanguage: 'fr',
+    deepgramModel: 'nova-3',
+    multilingual: false,
+    supported: true,
+    aiLanguageInstruction: 'French',
+  },
+  {
+    code: 'de',
+    label: 'German',
+    nativeLabel: 'Deutsch',
+    recordingMode: 'single',
+    deepgramLanguage: 'de',
+    deepgramModel: 'nova-3',
+    multilingual: false,
+    supported: true,
+    aiLanguageInstruction: 'German',
+  },
+  {
+    code: 'pt',
+    label: 'Portuguese',
+    nativeLabel: 'Português',
+    recordingMode: 'single',
+    deepgramLanguage: 'pt',
+    deepgramModel: 'nova-3',
+    multilingual: false,
+    supported: true,
+    aiLanguageInstruction: 'Portuguese',
+  },
+  {
+    code: 'ar',
+    label: 'Arabic',
+    nativeLabel: 'العربية',
+    recordingMode: 'single',
+    deepgramLanguage: 'ar',
+    deepgramModel: 'nova-3',
+    multilingual: false,
+    supported: true,
+    aiLanguageInstruction: 'Arabic (in Arabic script, preserving technical terms and names)',
+  },
+  {
+    code: 'zh',
+    label: 'Chinese',
+    nativeLabel: '中文',
+    recordingMode: 'single',
+    deepgramLanguage: 'zh',
+    deepgramModel: 'nova-3',
+    multilingual: false,
+    supported: true,
+    aiLanguageInstruction: 'Chinese (Simplified Chinese, preserving technical terms and names)',
+  },
+  {
+    code: 'ja',
+    label: 'Japanese',
+    nativeLabel: '日本語',
+    recordingMode: 'single',
+    deepgramLanguage: 'ja',
+    deepgramModel: 'nova-3',
+    multilingual: false,
+    supported: true,
+    aiLanguageInstruction: 'Japanese (preserving technical terms and names)',
+  },
+  {
+    code: 'ko',
+    label: 'Korean',
+    nativeLabel: '한국어',
+    recordingMode: 'single',
+    deepgramLanguage: 'ko',
+    deepgramModel: 'nova-3',
+    multilingual: false,
+    supported: true,
+    aiLanguageInstruction: 'Korean (preserving technical terms and names)',
   },
   {
     code: 'bn',
@@ -98,6 +186,17 @@ export const TRANSCRIPT_LANGUAGES = [
     aiLanguageInstruction: 'Marathi (in Devanagari script, preserving technical terms and names)',
   },
   {
+    code: 'ur',
+    label: 'Urdu',
+    nativeLabel: 'اردو',
+    recordingMode: 'single',
+    deepgramLanguage: 'ur',
+    deepgramModel: 'nova-3',
+    multilingual: false,
+    supported: true,
+    aiLanguageInstruction: 'Urdu (in Urdu script, preserving technical terms and names)',
+  },
+  {
     code: 'gu',
     label: 'Gujarati',
     nativeLabel: 'ગુજરાતી',
@@ -107,6 +206,17 @@ export const TRANSCRIPT_LANGUAGES = [
     multilingual: false,
     supported: true,
     aiLanguageInstruction: 'Gujarati (in Gujarati script, preserving technical terms and names)',
+  },
+  {
+    code: 'pa',
+    label: 'Punjabi',
+    nativeLabel: 'ਪੰਜਾਬੀ',
+    recordingMode: 'single',
+    deepgramLanguage: 'pa',
+    deepgramModel: 'nova-3',
+    multilingual: false,
+    supported: true,
+    aiLanguageInstruction: 'Punjabi (in Gurmukhi script, preserving technical terms and names)',
   },
   {
     code: 'kn',
@@ -131,26 +241,70 @@ export const TRANSCRIPT_LANGUAGES = [
     aiLanguageInstruction: 'Malayalam (in Malayalam script, preserving technical terms and names)',
   },
   {
-    code: 'pa',
-    label: 'Punjabi',
-    nativeLabel: 'ਪੰਜਾਬੀ',
+    code: 'it',
+    label: 'Italian',
+    nativeLabel: 'Italiano',
     recordingMode: 'single',
-    deepgramLanguage: 'pa',
+    deepgramLanguage: 'it',
     deepgramModel: 'nova-3',
     multilingual: false,
     supported: true,
-    aiLanguageInstruction: 'Punjabi (in Gurmukhi script, preserving technical terms and names)',
+    aiLanguageInstruction: 'Italian',
   },
   {
-    code: 'ur',
-    label: 'Urdu',
-    nativeLabel: 'اردو',
+    code: 'nl',
+    label: 'Dutch',
+    nativeLabel: 'Nederlands',
     recordingMode: 'single',
-    deepgramLanguage: 'ur',
+    deepgramLanguage: 'nl',
     deepgramModel: 'nova-3',
     multilingual: false,
     supported: true,
-    aiLanguageInstruction: 'Urdu (in Urdu script, preserving technical terms and names)',
+    aiLanguageInstruction: 'Dutch',
+  },
+  {
+    code: 'ru',
+    label: 'Russian',
+    nativeLabel: 'Русский',
+    recordingMode: 'single',
+    deepgramLanguage: 'ru',
+    deepgramModel: 'nova-3',
+    multilingual: false,
+    supported: true,
+    aiLanguageInstruction: 'Russian (in Cyrillic script, preserving technical terms and names)',
+  },
+  {
+    code: 'tr',
+    label: 'Turkish',
+    nativeLabel: 'Türkçe',
+    recordingMode: 'single',
+    deepgramLanguage: 'tr',
+    deepgramModel: 'nova-3',
+    multilingual: false,
+    supported: true,
+    aiLanguageInstruction: 'Turkish',
+  },
+  {
+    code: 'vi',
+    label: 'Vietnamese',
+    nativeLabel: 'Tiếng Việt',
+    recordingMode: 'single',
+    deepgramLanguage: 'vi',
+    deepgramModel: 'nova-3',
+    multilingual: false,
+    supported: true,
+    aiLanguageInstruction: 'Vietnamese',
+  },
+  {
+    code: 'id',
+    label: 'Indonesian',
+    nativeLabel: 'Bahasa Indonesia',
+    recordingMode: 'single',
+    deepgramLanguage: 'id',
+    deepgramModel: 'nova-3',
+    multilingual: false,
+    supported: true,
+    aiLanguageInstruction: 'Indonesian',
   },
 ];
 
@@ -181,7 +335,7 @@ export function normalizeTranscriptLanguage(code) {
   if (TRANSCRIPT_LANGUAGE_MAP.has(clean)) {
     return clean;
   }
-  return 'en';
+  return 'auto';
 }
 
 export function normalizeOutputLanguage(code) {
@@ -198,10 +352,20 @@ export function resolveDeepgramLanguageConfig(code) {
 }
 
 export function resolveRecordingLanguageMode(code) {
-  return resolveDeepgramLanguageConfig(code)?.recordingMode || 'single';
+  return resolveDeepgramLanguageConfig(code)?.recordingMode || 'auto';
 }
 
-export function resolveAiOutputInstruction(outputLanguage = 'same', transcriptLanguage = 'en') {
+export function resolveEffectiveUserPreferences(preferences = {}) {
+  const effectiveTxLang = preferences?.explicitTranscriptLanguage
+    ? normalizeTranscriptLanguage(preferences.defaultTranscriptLanguage)
+    : 'auto';
+  return {
+    ...preferences,
+    defaultTranscriptLanguage: effectiveTxLang,
+  };
+}
+
+export function resolveAiOutputInstruction(outputLanguage = 'same', transcriptLanguage = 'auto') {
   const normOut = normalizeOutputLanguage(outputLanguage);
   const normTx = normalizeTranscriptLanguage(transcriptLanguage);
 
@@ -210,7 +374,7 @@ export function resolveAiOutputInstruction(outputLanguage = 'same', transcriptLa
       return {
         targetCode: 'auto',
         instruction:
-          'the primary language used in the transcript (if the transcript mixes Hindi and English, use natural Hinglish matching the transcript)',
+          'the primary language used in the transcript (if the transcript mixes languages, match the natural phrasing of the transcript)',
       };
     }
     const txMeta = TRANSCRIPT_LANGUAGE_MAP.get(normTx);

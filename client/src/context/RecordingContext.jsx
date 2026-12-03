@@ -28,13 +28,13 @@ export function RecordingProvider({ children }) {
   const { t } = useI18n();
   const navigate = useNavigate();
 
+  const defaultPreferredLang = user?.preferences?.defaultTranscriptLanguage || 'auto';
   const [title, setTitleState] = useState('Team Sync Meeting');
   const [audioSource, setAudioSourceState] = useState(
     user?.preferences?.defaultAudioSource || 'microphone'
   );
-  const [transcriptLanguage, setTranscriptLanguageState] = useState(
-    user?.preferences?.defaultTranscriptLanguage || 'en'
-  );
+  const [transcriptLanguage, setTranscriptLanguageState] = useState(defaultPreferredLang);
+  const [detectedLanguages, setDetectedLanguages] = useState([]);
   const [outputLanguage, setOutputLanguageState] = useState(
     user?.preferences?.defaultOutputLanguage || 'same'
   );
@@ -73,6 +73,7 @@ export function RecordingProvider({ children }) {
   const sttRestartCountRef = useRef(0);
   const isRestartingSttRef = useRef(false);
   const latencySamplesRef = useRef([]);
+  const hasCustomTranscriptLangRef = useRef(false);
 
   // Refs for latest metadata so socket reconnect and stop handlers never read stale closures
   const titleRef = useRef(title);
@@ -89,10 +90,23 @@ export function RecordingProvider({ children }) {
     audioSourceRef.current = val;
     setAudioSourceState(val);
   };
-  const setTranscriptLanguage = (val) => {
+  const setTranscriptLanguage = (val, { custom = true } = {}) => {
+    if (custom) hasCustomTranscriptLangRef.current = true;
     transcriptLanguageRef.current = val;
     setTranscriptLanguageState(val);
   };
+
+  useEffect(() => {
+    if (
+      !hasCustomTranscriptLangRef.current &&
+      statusRef.current === RECORDING_STATES.IDLE &&
+      !meetingIdRef.current
+    ) {
+      const nextPref = user?.preferences?.defaultTranscriptLanguage || 'auto';
+      transcriptLanguageRef.current = nextPref;
+      setTranscriptLanguageState(nextPref);
+    }
+  }, [user?.preferences?.defaultTranscriptLanguage]);
   const setOutputLanguage = (val) => {
     outputLanguageRef.current = val;
     setOutputLanguageState(val);
@@ -119,6 +133,7 @@ export function RecordingProvider({ children }) {
         title,
         audioSource,
         transcriptLanguage,
+        detectedLanguages,
         outputLanguage,
         elapsedSeconds: elapsedRef.current,
         segments,
@@ -217,9 +232,16 @@ export function RecordingProvider({ children }) {
     });
   };
 
+  const noteDetectedLanguage = (seg) => {
+    const code = String(seg?.providerDetectedLanguage || seg?.language || '').trim().toLowerCase();
+    if (!code) return;
+    setDetectedLanguages((prev) => (prev.includes(code) ? prev : [...prev, code]));
+  };
+
   const appendFinalSegment = (seg) => {
     if (!seg?.segmentId || !seg?.text || seenIdsRef.current.has(seg.segmentId)) return;
     seenIdsRef.current.add(seg.segmentId);
+    noteDetectedLanguage(seg);
     setInterimSegment(null);
     setSegments((prev) => {
       const next = [...prev, seg];
@@ -237,10 +259,15 @@ export function RecordingProvider({ children }) {
     seenIdsRef.current = new Set();
     latencySamplesRef.current = [];
     emittedChunkCountRef.current = 0;
+    hasCustomTranscriptLangRef.current = false;
+    const defaultLang = user?.preferences?.defaultTranscriptLanguage || 'auto';
+    transcriptLanguageRef.current = defaultLang;
+    setTranscriptLanguageState(defaultLang);
     audioEngineRef.current = null;
     setAudioEngine(null);
     setElapsedSeconds(0);
     setSegments([]);
+    setDetectedLanguages([]);
     setInterimSegment(null);
     setHighlightsSaved([]);
     setLatencyStats(INITIAL_LATENCY);
@@ -386,6 +413,7 @@ export function RecordingProvider({ children }) {
 
     socket.on('transcript-partial', (seg) => {
       recordLatencySample(seg);
+      noteDetectedLanguage(seg);
       setInterimSegment(seg);
     });
 
@@ -533,6 +561,7 @@ export function RecordingProvider({ children }) {
         elapsedRef.current = 0;
         setElapsedSeconds(0);
         setSegments([]);
+        setDetectedLanguages([]);
         setInterimSegment(null);
         setHighlightsSaved([]);
         latencySamplesRef.current = [];
@@ -545,7 +574,7 @@ export function RecordingProvider({ children }) {
         setTitle(recoveryCandidate.title || titleRef.current);
         if (recoveryCandidate.transcriptLanguage) {
           activeTxLang = recoveryCandidate.transcriptLanguage;
-          setTranscriptLanguage(activeTxLang);
+          setTranscriptLanguage(activeTxLang, { custom: true });
         }
         if (recoveryCandidate.outputLanguage) {
           activeOutLang = recoveryCandidate.outputLanguage;
@@ -553,6 +582,9 @@ export function RecordingProvider({ children }) {
         }
         const restored = recoveryCandidate.segments || [];
         seenIdsRef.current = new Set(restored.map((s) => s.segmentId));
+        setDetectedLanguages([
+          ...new Set(restored.map((s) => String(s?.language || '').trim().toLowerCase()).filter(Boolean)),
+        ]);
         setSegments(restored);
       }
 
@@ -824,6 +856,7 @@ export function RecordingProvider({ children }) {
         audioSource,
         setAudioSource,
         transcriptLanguage,
+        detectedLanguages,
         outputLanguage,
         template,
         setTemplate,

@@ -121,7 +121,7 @@ export class DeepgramStreamSession {
     meetingId,
     timeOffsetSeconds = 0,
     mimeType = '',
-    language = 'en',
+    language = 'auto',
     onTranscript,
     onStatus,
     onError,

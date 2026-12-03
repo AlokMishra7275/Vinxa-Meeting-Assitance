@@ -126,13 +126,13 @@ const meetingSchema = new mongoose.Schema(
     },
     transcriptLanguage: {
       type: String,
-      default: 'en',
+      default: 'auto',
       trim: true,
     },
     recordingLanguageMode: {
       type: String,
       enum: ['single', 'auto', 'mixed'],
-      default: 'single',
+      default: 'auto',
     },
     detectedLanguages: {
       type: [String],

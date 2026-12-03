@@ -30,6 +30,7 @@ import {
   resolveDeepgramLanguageConfig,
   resolveRecordingLanguageMode,
   resolveAiOutputInstruction,
+  resolveEffectiveUserPreferences,
 } from '../src/config/languages.js';
 import { serializePublicMeeting } from '../src/routes/shareRoutes.js';
 import { signAuthToken, verifyAuthToken } from '../src/middleware/auth.js';
@@ -98,18 +99,33 @@ test('sttService formats timestamps and extracts dominant diarized speaker', () 
   assert.equal(webmStt._hasExpectedHeader(Buffer.from([0x1a, 0x45, 0xdf, 0xa3])), true);
   assert.equal(webmStt._hasExpectedHeader(Buffer.from([0x43, 0xc3, 0x81, 0x00])), false);
 
-  assert.equal(TRANSCRIPT_LANGUAGES.length, 13);
+  assert.equal(TRANSCRIPT_LANGUAGES.length, 27);
+  assert.equal(TRANSCRIPT_LANGUAGES[0].code, 'auto');
+  for (const requiredCode of ['auto', 'en', 'hi', 'es', 'fr', 'de', 'pt', 'ar', 'zh', 'ja', 'ko', 'bn', 'ta', 'te', 'mr', 'ur', 'gu', 'pa']) {
+    const cfg = resolveDeepgramLanguageConfig(requiredCode);
+    assert.equal(cfg.code, requiredCode, `Expected ${requiredCode} in language catalog`);
+    assert.equal(cfg.deepgramModel, 'nova-3');
+  }
   assert.equal(resolveDeepgramLanguageConfig('hi').deepgramLanguage, 'hi');
   assert.equal(resolveDeepgramLanguageConfig('hi').deepgramModel, 'nova-3');
   assert.equal(resolveDeepgramLanguageConfig('hinglish').deepgramLanguage, 'multi');
   assert.equal(resolveDeepgramLanguageConfig('auto').deepgramLanguage, 'multi');
+  assert.equal(resolveDeepgramLanguageConfig('es').deepgramLanguage, 'es');
   assert.equal(resolveDeepgramLanguageConfig('ta').deepgramLanguage, 'ta');
-  assert.equal(resolveDeepgramLanguageConfig('unknown-xx').deepgramLanguage, 'en');
+  assert.equal(resolveDeepgramLanguageConfig('unknown-xx').code, 'auto');
+  assert.equal(resolveDeepgramLanguageConfig('unknown-xx').deepgramLanguage, 'multi');
+
+  assert.equal(resolveEffectiveUserPreferences({ defaultTranscriptLanguage: 'en' }).defaultTranscriptLanguage, 'auto');
+  assert.equal(
+    resolveEffectiveUserPreferences({ defaultTranscriptLanguage: 'es', explicitTranscriptLanguage: true }).defaultTranscriptLanguage,
+    'es'
+  );
 
   assert.equal(resolveRecordingLanguageMode('en'), 'single');
   assert.equal(resolveRecordingLanguageMode('hi'), 'single');
   assert.equal(resolveRecordingLanguageMode('hinglish'), 'mixed');
   assert.equal(resolveRecordingLanguageMode('auto'), 'auto');
+  assert.equal(resolveRecordingLanguageMode('unknown-xx'), 'auto');
 
   assert.equal(
     extractProviderLanguage(

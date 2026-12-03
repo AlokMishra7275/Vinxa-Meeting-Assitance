@@ -356,7 +356,7 @@ export function DashboardOverview() {
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
                       <span className="px-2 py-0.5 rounded bg-white/[0.04] border border-white/[0.07] text-slate-300">
-                        {formatLanguageDisplay(m.transcriptLanguage || 'en')}
+                        {formatLanguageDisplay(m.transcriptLanguage || 'auto')}
                       </span>
                       {typeof m.segmentCount === 'number' && (
                         <span className="px-2 py-0.5 rounded bg-white/[0.04] border border-white/[0.07] text-slate-400 font-mono">

@@ -86,7 +86,7 @@ export function serializePublicMeeting(meeting) {
     startedAt: meeting.startedAt,
     durationSeconds: meeting.durationSeconds,
     template: meeting.template || 'general',
-    transcriptLanguage: meeting.transcriptLanguage || 'en',
+    transcriptLanguage: meeting.transcriptLanguage || 'auto',
     outputLanguage: meeting.notes?.outputLanguage || meeting.outputLanguage || 'same',
     sharePolicy: {
       ...policy,
