@@ -870,17 +870,17 @@ const NUMBER_WORDS = {
 function extractRecencyCount(query) {
   const lower = String(query || '').toLowerCase();
   const explicitMatch = lower.match(
-    /\b(?:last|latest|recent|past)\s+(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\b/
+    /\b(?:last|latest|recent|past|previous)\s+(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\b/
   );
   if (explicitMatch) {
     const token = explicitMatch[1];
     const n = NUMBER_WORDS[token] || Number(token);
     if (Number.isFinite(n) && n > 0) return Math.min(10, n);
   }
-  if (/\b(?:last|latest|most recent)\s+meeting\b/.test(lower)) {
+  if (/\b(?:last|latest|most recent|previous)\s+meeting\b/.test(lower)) {
     return 1;
   }
-  if (/\b(?:recent|latest)\s+meetings\b/.test(lower)) {
+  if (/\b(?:recent|latest|previous)\s+meetings\b/.test(lower)) {
     return 3;
   }
   return 0;
@@ -1096,6 +1096,319 @@ Return valid JSON:
       providerUsed: 'keyword-fallback',
     };
   }
+}
+
+const MAX_CHAT_HISTORY_TURNS = 10;
+const MAX_CHAT_CONTEXT_CHARS = 28000;
+
+function detectChatIntents(text = '') {
+  const q = String(text || '');
+  return {
+    wantsTasks: /\b(task|tasks|action item|action items|todo|to-do|pending|assign|assigned|responsible|owner|completed)\b/i.test(q),
+    wantsDeadlines: /\b(deadline|deadlines|due|schedule|timeline|commitment|commitments|when)\b/i.test(q),
+    wantsDecisions: /\b(decision|decisions|decided|agreed|approve|approved|conclude|concluded)\b/i.test(q),
+    wantsBlockers: /\b(blocker|blockers|risk|risks|issue|issues|problem|problems|challenge|challenges|highlight|highlights)\b/i.test(q),
+    wantsMultiSummary: /\b(all|across|compare|comparison|between|summarize|summary|overview|every|last|recent|previous)\b/i.test(q),
+  };
+}
+
+function buildCompactMeetingContext(meeting, matchingSegments = [], { compactOnly = false } = {}) {
+  const dateStr = meeting.startedAt
+    ? new Date(meeting.startedAt).toISOString().slice(0, 16).replace('T', ' ')
+    : 'Unknown date';
+  const notes = meeting.notes || {};
+  const actionLines = (notes.actionItems || []).map(
+    (a) =>
+      `- ${a.task} | Owner: ${a.assignee || 'Unassigned'} | Due: ${a.deadline || 'Unspecified'} | Priority: ${a.priority || 'medium'} | Status: ${a.status || 'pending'}`
+  );
+  const deadlineLines = (notes.deadlines || []).map(
+    (d) => `- ${d.item} | Owner: ${d.owner || 'Unassigned'} | Due: ${d.date || 'Unspecified'}`
+  );
+  const highlightLines = (notes.highlights || []).map(
+    (h) => `- [${h.timestampLabel || '00:00:00'} | ${h.category || 'note'}] ${h.speaker || 'Speaker 1'}: ${h.text}${h.note ? ` (Note: ${h.note})` : ''}`
+  );
+
+  if (compactOnly) {
+    return `=== Meeting: "${meeting.title || 'Untitled Meeting'}" (${dateStr} UTC) ===
+Summary: ${notes.summary || 'None'}
+Decisions Count: ${(notes.decisions || []).length} | Action Items Count: ${actionLines.length} | Deadlines Count: ${deadlineLines.length}`;
+  }
+
+  const transcriptList = Array.isArray(meeting.transcript) ? meeting.transcript : [];
+  const chosenSegments =
+    matchingSegments.length > 0
+      ? matchingSegments.slice(0, 18)
+      : transcriptList.slice(0, 14);
+  const transcriptLines = chosenSegments.map(
+    (s) => `[${s.timestampLabel || '00:00:00'}] ${s.speaker || 'Speaker 1'}: ${s.text}`
+  );
+
+  return [
+    `=== Meeting: "${meeting.title || 'Untitled Meeting'}" (${dateStr} UTC, Duration: ${Math.round((meeting.durationSeconds || 0) / 60)}m) ===`,
+    `Participants: ${(notes.participants || []).join(', ') || 'Unspecified'}`,
+    `Summary: ${notes.summary || 'None'}`,
+    `Key Points:\n${(notes.keyPoints || []).map((k) => `- ${k}`).join('\n') || '- None'}`,
+    `Confirmed Decisions:\n${(notes.decisions || []).map((d) => `- ${d}`).join('\n') || '- None recorded'}`,
+    `Action Items:\n${actionLines.join('\n') || '- None recorded'}`,
+    `Deadlines & Commitments:\n${deadlineLines.join('\n') || '- None specified'}`,
+    highlightLines.length > 0 ? `Highlights, Risks & Blockers:\n${highlightLines.join('\n')}` : null,
+    transcriptLines.length > 0 ? `Relevant Transcript Excerpts:\n${transcriptLines.join('\n')}` : null,
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+/**
+ * Conversational AI meeting assistant backed by Gemini (`callConfiguredModel`).
+ * Retrieves the most relevant user meetings using recency, structural intent, and keywords,
+ * includes bounded chat history for follow-ups, and enforces strict zero-hallucination rules.
+ */
+export async function chatWithMeetingsAI(
+  message,
+  meetings = [],
+  { history = [], _callModel = null } = {}
+) {
+  const cleanMessage = String(message || '').trim();
+  if (!cleanMessage) {
+    const err = new Error('A question or message is required.');
+    err.status = 400;
+    throw err;
+  }
+
+  if (!Array.isArray(meetings) || meetings.length === 0) {
+    return {
+      reply:
+        'You do not have any recorded meetings yet. Record a meeting first and then ask me about decisions, action items, deadlines, or discussions.',
+      referencedMeetings: [],
+      citations: [],
+      totalMeetingsScanned: 0,
+      contextMeetingsCount: 0,
+      providerUsed: 'none',
+    };
+  }
+
+  const sanitizedHistory = (Array.isArray(history) ? history : [])
+    .filter((h) => h && (h.role === 'user' || h.role === 'assistant') && typeof h.content === 'string' && h.content.trim())
+    .slice(-MAX_CHAT_HISTORY_TURNS)
+    .map((h) => ({
+      role: h.role,
+      content: h.content.trim().slice(0, 1500),
+    }));
+
+  const recentUserText = sanitizedHistory
+    .filter((h) => h.role === 'user')
+    .slice(-2)
+    .map((h) => h.content)
+    .join(' ');
+  const combinedForRetrieval = `${recentUserText} ${cleanMessage}`.trim();
+
+  const terms = extractSearchTerms(combinedForRetrieval);
+  const directTerms = extractSearchTerms(cleanMessage);
+  const recencyCount = Math.max(
+    extractRecencyCount(cleanMessage),
+    sanitizedHistory.length > 0 ? extractRecencyCount(combinedForRetrieval) : 0
+  );
+  const intents = detectChatIntents(cleanMessage);
+  const hasBroadIntent =
+    intents.wantsTasks ||
+    intents.wantsDeadlines ||
+    intents.wantsDecisions ||
+    intents.wantsBlockers ||
+    intents.wantsMultiSummary;
+
+  const sortedByDate = [...meetings].sort(
+    (a, b) => new Date(b.startedAt || b.createdAt || 0) - new Date(a.startedAt || a.createdAt || 0)
+  );
+  const recencyIds = new Set(
+    recencyCount > 0 ? sortedByDate.slice(0, recencyCount).map((m) => String(m._id)) : []
+  );
+
+  const scored = sortedByDate.map((m) => {
+    const notes = m.notes || {};
+    const titleLower = String(m.title || '').toLowerCase();
+    const notesText = [
+      notes.summary || '',
+      ...(notes.decisions || []),
+      ...(notes.keyPoints || []),
+      ...(notes.participants || []),
+      ...(notes.highlights || []).map((h) => `${h.text} ${h.note || ''} ${h.category || ''}`),
+      ...(notes.deadlines || []).map((d) => `${d.item} ${d.date} ${d.owner}`),
+      ...(notes.actionItems || []).map(
+        (a) => `${a.task} ${a.description || ''} ${a.assignee} ${a.deadline} ${a.status}`
+      ),
+    ]
+      .join('\n')
+      .toLowerCase();
+
+    let score = 0;
+    for (const term of directTerms) {
+      if (titleLower.includes(term)) score += 5;
+      if (notesText.includes(term)) score += 3;
+    }
+    if (score === 0 && sanitizedHistory.length > 0) {
+      for (const term of terms) {
+        if (titleLower.includes(term)) score += 3;
+        if (notesText.includes(term)) score += 2;
+      }
+    }
+
+    const matchingSegments = (m.transcript || [])
+      .filter((seg) => terms.some((term) => String(seg.text || '').toLowerCase().includes(term)))
+      .slice(0, 14);
+    if (matchingSegments.length > 0) {
+      score += Math.min(8, matchingSegments.length * 2);
+    }
+
+    if (intents.wantsTasks && (notes.actionItems || []).length > 0) score += 4;
+    if (
+      intents.wantsDeadlines &&
+      ((notes.deadlines || []).length > 0 ||
+        (notes.actionItems || []).some((a) => a.deadline && !/^unspecified$/i.test(a.deadline)))
+    ) {
+      score += 4;
+    }
+    if (intents.wantsDecisions && (notes.decisions || []).length > 0) score += 4;
+    if (
+      intents.wantsBlockers &&
+      (notes.highlights || []).some((h) => ['risk', 'blocker', 'question'].includes(h.category))
+    ) {
+      score += 4;
+    }
+    if (recencyIds.has(String(m._id))) score += 25;
+
+    return { meeting: m, score, matchingSegments };
+  });
+
+  scored.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    return (
+      new Date(b.meeting.startedAt || b.meeting.createdAt || 0) -
+      new Date(a.meeting.startedAt || a.meeting.createdAt || 0)
+    );
+  });
+
+  const maxToSelect = Math.min(8, Math.max(recencyCount || 0, 6));
+  let selected = [];
+  if (recencyCount > 0) {
+    selected = scored.filter((item) => recencyIds.has(String(item.meeting._id)) || item.score > 4).slice(0, maxToSelect);
+  } else {
+    selected = scored.filter((item) => item.score > 0).slice(0, maxToSelect);
+  }
+
+  let noDirectMatches = false;
+  if (selected.length === 0) {
+    noDirectMatches = !hasBroadIntent && sanitizedHistory.length === 0;
+    selected = scored.slice(0, hasBroadIntent || sanitizedHistory.length > 0 ? 4 : 3);
+  }
+
+  let contextChars = 0;
+  const contextBlocks = [];
+  const includedPool = [];
+  for (let i = 0; i < selected.length; i += 1) {
+    const item = selected[i];
+    const block = buildCompactMeetingContext(item.meeting, item.matchingSegments, {
+      compactOnly: noDirectMatches,
+    });
+    if (contextChars + block.length > MAX_CHAT_CONTEXT_CHARS && contextBlocks.length > 0) {
+      break;
+    }
+    contextChars += block.length;
+    contextBlocks.push(`[Record #${i + 1}]\n${block}`);
+    includedPool.push(item);
+  }
+
+  const historySection =
+    sanitizedHistory.length > 0
+      ? sanitizedHistory
+          .map((turn) => `${turn.role === 'user' ? 'User' : 'Assistant'}: ${turn.content}`)
+          .join('\n')
+      : 'None (start of conversation)';
+
+  const prompt = `You are Vinxa AI, an intelligent conversational meeting assistant.
+Answer the user's latest question accurately using ONLY the retrieved meeting records below and the prior conversation turns.
+
+STRICT GROUNDING & RESPONSE RULES:
+1. Give direct, concise, professional answers.
+2. Use bullet points ("- ...") when listing multiple points, decisions, tasks, deadlines, or comparisons.
+3. Cite meeting titles and dates wherever possible, and speakers/timestamps ([HH:MM:SS]) when citing discussions.
+4. Clearly distinguish confirmed decisions from suggestions, discussions, or open questions.
+5. For multi-meeting or comparison questions, compare all relevant meetings explicitly.
+6. NEVER invent facts, decisions, task owners, or deadlines. Use "Unassigned" or "Not specified" if absent.
+7. If the requested information is NOT present in the provided meeting records, state clearly: "I could not find that information in your available meeting records."
+
+Conversation History:
+${historySection}
+
+Latest User Question:
+${cleanMessage}
+
+Available Meeting Records (Total user meetings: ${meetings.length}, Retrieved below: ${includedPool.length}):
+${contextBlocks.join('\n\n')}
+
+Return ONLY valid JSON matching this schema:
+{
+  "answer": "Your concise, grounded, markdown-friendly answer.",
+  "referencedIndices": [1]
+}
+Where "referencedIndices" is an array of 1-based Record numbers ([Record #1], etc.) you actually cited or relied upon (or [] if none matched).`;
+
+  const runModel = typeof _callModel === 'function' ? _callModel : callConfiguredModel;
+  const { text, providerUsed } = await runModel(prompt);
+
+  let parsed = null;
+  try {
+    parsed = parseJsonResponse(text);
+  } catch {
+    parsed = null;
+  }
+
+  const reply =
+    (parsed && typeof parsed.answer === 'string' && parsed.answer.trim()) ||
+    String(text || '').trim() ||
+    'I could not generate an answer from the available meeting records.';
+
+  let referencedPool = includedPool;
+  if (Array.isArray(parsed?.referencedIndices)) {
+    const validIdx = parsed.referencedIndices
+      .map((n) => Number(n) - 1)
+      .filter((idx) => Number.isInteger(idx) && idx >= 0 && idx < includedPool.length);
+    if (validIdx.length > 0) {
+      referencedPool = [...new Set(validIdx)].map((idx) => includedPool[idx]);
+    } else if (parsed.referencedIndices.length === 0) {
+      referencedPool = [];
+    }
+  } else if (noDirectMatches) {
+    referencedPool = [];
+  }
+
+  const referencedMeetings = referencedPool.map(({ meeting }) => ({
+    meetingId: String(meeting._id),
+    title: meeting.title,
+    startedAt: meeting.startedAt,
+    durationSeconds: meeting.durationSeconds,
+  }));
+
+  const citations = referencedPool.flatMap(({ meeting, matchingSegments }) =>
+    (matchingSegments || []).slice(0, 3).map((seg) => ({
+      meetingId: String(meeting._id),
+      title: meeting.title,
+      startedAt: meeting.startedAt,
+      segmentId: seg.segmentId || null,
+      timestampLabel: seg.timestampLabel || '00:00:00',
+      speaker: seg.speaker || 'Speaker 1',
+      excerpt: seg.text,
+      sourceType: 'transcript',
+    }))
+  );
+
+  return {
+    reply,
+    referencedMeetings,
+    citations,
+    totalMeetingsScanned: meetings.length,
+    contextMeetingsCount: includedPool.length,
+    providerUsed: providerUsed || 'gemini',
+  };
 }
 
 export async function getOutboundNetworkInfo({ _fetch = null } = {}) {
