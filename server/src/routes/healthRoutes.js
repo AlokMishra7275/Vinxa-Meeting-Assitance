@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { isDatabaseConnected } from '../config/db.js';
 import { getProviderReadiness, env } from '../config/env.js';
+import { normalizeGoogleRedirectUri } from '../services/googleAuthService.js';
 
 const router = Router();
 
@@ -26,11 +27,15 @@ router.get('/', (_req, res) => {
       deployedGitCommit: env.deployedGitCommit,
       nodeEnv: env.nodeEnv,
     },
-    // Diagnostic: show key lengths (never values) so you can verify .env loaded
+    // Diagnostic: show key presence/lengths (never secret values) so you can verify .env loaded
     _debug: {
       deepgramKeyLength: env.deepgramApiKey?.length ?? 0,
       geminiKeyLength: env.geminiApiKey?.length ?? 0,
       openaiKeyLength: env.openaiApiKey?.length ?? 0,
+      googleClientIdSet: Boolean(env.googleClientId),
+      googleClientSecretSet: Boolean(env.googleClientSecret),
+      googleRedirectUriSet: Boolean(env.googleRedirectUri),
+      googleRedirectUriNormalized: normalizeGoogleRedirectUri(env.googleRedirectUri) || null,
       mongoUriSet: Boolean(env.mongoUri),
       nodeEnv: env.nodeEnv,
     },

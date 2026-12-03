@@ -15,6 +15,9 @@ import {
   consumeGoogleAuthHandoff,
   createGoogleAuthHandoff,
   createGoogleOAuthState,
+  getGoogleOAuthConfig,
+  isGoogleOAuthConfigured,
+  normalizeGoogleRedirectUri,
   parseCookieHeader,
   resolveOrCreateGoogleUser,
   verifyAndConsumeGoogleOAuthState,
@@ -339,6 +342,9 @@ test('Google OAuth CSRF/State, Cancellation, Handoff Exchange, and JWT Session I
   );
 
   // Express HTTP flow: /api/auth/google -> /api/auth/google/callback -> /api/auth/google/exchange
+  let currentNonceForMockFetch = '';
+  let tokenExchangeRedirectUri = '';
+  let tokenExchangeClientId = '';
   const app = express();
   app.use(express.json());
   app.use(
@@ -353,11 +359,8 @@ test('Google OAuth CSRF/State, Cancellation, Handoff Exchange, and JWT Session I
       _fetch: async (url, init) => {
         if (url === 'https://oauth2.googleapis.com/token') {
           const params = new URLSearchParams(init.body);
-          const sentCode = params.get('code');
-          if (sentCode === 'code-valid-new-user') {
-            const authNonce = params.get('code'); // unused
-            void authNonce;
-          }
+          tokenExchangeRedirectUri = params.get('redirect_uri');
+          tokenExchangeClientId = params.get('client_id');
           const idToken = signTestGoogleIdToken({
             iss: 'https://accounts.google.com',
             aud: TEST_GOOGLE_CONFIG.clientId,
@@ -381,8 +384,6 @@ test('Google OAuth CSRF/State, Cancellation, Handoff Exchange, and JWT Session I
       },
     })
   );
-
-  let currentNonceForMockFetch = '';
 
   await withServer(app, async (baseUrl) => {
     // 1. Cancellation check
@@ -419,6 +420,8 @@ test('Google OAuth CSRF/State, Cancellation, Handoff Exchange, and JWT Session I
     const loc2 = new URL(startOk.headers.get('location'));
     const okState = loc2.searchParams.get('state');
     currentNonceForMockFetch = loc2.searchParams.get('nonce');
+    const authRedirectUri = loc2.searchParams.get('redirect_uri');
+    assert.equal(authRedirectUri, 'https://vinxa-server.onrender.com/api/auth/google/callback');
 
     const okCb = await fetch(
       `${baseUrl}/api/auth/google/callback?code=code-valid-new-user&state=${encodeURIComponent(okState)}`,
@@ -428,6 +431,12 @@ test('Google OAuth CSRF/State, Cancellation, Handoff Exchange, and JWT Session I
       }
     );
     assert.equal(okCb.status, 302);
+    assert.equal(
+      tokenExchangeRedirectUri,
+      authRedirectUri,
+      'Token exchange redirect_uri must match authorization request redirect_uri byte-for-byte'
+    );
+    assert.equal(tokenExchangeClientId, TEST_GOOGLE_CONFIG.clientId);
     const okRedirect = new URL(okCb.headers.get('location'));
     assert.equal(okRedirect.origin, 'http://localhost:5173');
     assert.equal(okRedirect.searchParams.get('mode'), 'register');
@@ -483,4 +492,64 @@ test('Google OAuth CSRF/State, Cancellation, Handoff Exchange, and JWT Session I
   const directCode = await createGoogleAuthHandoff(sampleUser._id, { handoffStore });
   const fetched = await consumeGoogleAuthHandoff(directCode, { handoffStore, userStore });
   assert.equal(String(fetched._id), String(sampleUser._id));
+});
+
+test('Google Redirect URI Normalization: strips quotes/trailing slashes, enforces HTTPS in production, and rejects invalid paths', async () => {
+  assert.equal(
+    normalizeGoogleRedirectUri('  "https://vinxa-server.onrender.com/api/auth/google/callback/"  ', {
+      isProduction: true,
+    }),
+    'https://vinxa-server.onrender.com/api/auth/google/callback'
+  );
+  assert.equal(
+    normalizeGoogleRedirectUri('http://vinxa-server.onrender.com/api/auth/google/callback/', {
+      isProduction: true,
+    }),
+    'https://vinxa-server.onrender.com/api/auth/google/callback'
+  );
+  assert.equal(
+    normalizeGoogleRedirectUri('http://localhost:5000/api/auth/google/callback/', {
+      isProduction: false,
+    }),
+    'http://localhost:5000/api/auth/google/callback'
+  );
+  assert.equal(
+    normalizeGoogleRedirectUri('https://vinxa-server.onrender.com/wrong/callback', {
+      isProduction: true,
+    }),
+    ''
+  );
+
+  const messyConfig = getGoogleOAuthConfig({
+    clientId: '  "my-client-id.apps.googleusercontent.com"  ',
+    clientSecret: ' "secret-val" ',
+    redirectUri: 'http://vinxa-server.onrender.com/api/auth/google/callback/',
+    isProduction: true,
+  });
+  assert.equal(messyConfig.clientId, 'my-client-id.apps.googleusercontent.com');
+  assert.equal(messyConfig.clientSecret, 'secret-val');
+  assert.equal(messyConfig.redirectUri, 'https://vinxa-server.onrender.com/api/auth/google/callback');
+  assert.equal(isGoogleOAuthConfigured(messyConfig), true);
+
+  const badPathConfig = getGoogleOAuthConfig({
+    clientId: 'my-client-id',
+    clientSecret: 'my-secret',
+    redirectUri: 'https://vinxa-server.onrender.com/api/auth/wrong',
+    isProduction: true,
+  });
+  assert.equal(isGoogleOAuthConfigured(badPathConfig), false);
+
+  const app = express();
+  app.use('/api/auth', createAuthRouter({ googleConfigOverrides: messyConfig, skipDbCheck: true }));
+  await withServer(app, async (baseUrl) => {
+    const provRes = await fetch(`${baseUrl}/api/auth/providers`);
+    assert.equal(provRes.status, 200);
+    const provJson = await provRes.json();
+    assert.equal(provJson.google, true);
+    assert.equal(
+      provJson.googleRedirectUri,
+      'https://vinxa-server.onrender.com/api/auth/google/callback'
+    );
+    assert.equal(JSON.stringify(provJson).includes('secret-val'), false);
+  });
 });

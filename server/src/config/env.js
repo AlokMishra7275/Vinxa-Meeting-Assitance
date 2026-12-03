@@ -76,6 +76,13 @@ if (DEPRECATED_GEMINI_MODELS.has(rawGeminiModel.toLowerCase())) {
   );
 }
 
+function cleanEnvString(value) {
+  return String(value || '')
+    .trim()
+    .replace(/^['"]+|['"]+$/g, '')
+    .trim();
+}
+
 export const env = {
   port: Number(process.env.PORT) || 5000,
   nodeEnv: process.env.NODE_ENV || 'development',
@@ -85,13 +92,13 @@ export const env = {
   jwtSecret: process.env.JWT_SECRET || (process.env.NODE_ENV === 'production' ? '' : 'vinxa-dev-only-insecure-secret-change-me'),
   jwtExpiresIn: process.env.JWT_EXPIRES_IN || '7d',
   webhookEncryptionKey: process.env.WEBHOOK_ENCRYPTION_KEY || '',
-  jiraClientId: String(process.env.JIRA_CLIENT_ID || '').trim(),
-  jiraClientSecret: String(process.env.JIRA_CLIENT_SECRET || '').trim(),
-  jiraRedirectUri: String(process.env.JIRA_REDIRECT_URI || '').trim(),
-  jiraTokenEncryptionKey: String(process.env.JIRA_TOKEN_ENCRYPTION_KEY || '').trim(),
-  googleClientId: String(process.env.GOOGLE_CLIENT_ID || '').trim(),
-  googleClientSecret: String(process.env.GOOGLE_CLIENT_SECRET || '').trim(),
-  googleRedirectUri: String(process.env.GOOGLE_REDIRECT_URI || '').trim(),
+  jiraClientId: cleanEnvString(process.env.JIRA_CLIENT_ID),
+  jiraClientSecret: cleanEnvString(process.env.JIRA_CLIENT_SECRET),
+  jiraRedirectUri: cleanEnvString(process.env.JIRA_REDIRECT_URI),
+  jiraTokenEncryptionKey: cleanEnvString(process.env.JIRA_TOKEN_ENCRYPTION_KEY),
+  googleClientId: cleanEnvString(process.env.GOOGLE_CLIENT_ID),
+  googleClientSecret: cleanEnvString(process.env.GOOGLE_CLIENT_SECRET),
+  googleRedirectUri: cleanEnvString(process.env.GOOGLE_REDIRECT_URI),
   deepgramApiKey: process.env.DEEPGRAM_API_KEY || '',
   aiProvider: (process.env.AI_PROVIDER || 'auto').toLowerCase(),
   geminiApiKey: process.env.GEMINI_API_KEY || '',

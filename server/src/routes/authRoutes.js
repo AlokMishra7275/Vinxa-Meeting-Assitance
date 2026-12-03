@@ -64,6 +64,7 @@ export function createAuthRouter({
     const config = resolveGoogleConfig();
     return res.json({
       google: isGoogleOAuthConfigured(config),
+      googleRedirectUri: config.redirectUri || null,
     });
   });
 
@@ -77,10 +78,11 @@ export function createAuthRouter({
         throw Object.assign(new Error('Database is temporarily unavailable.'), { status: 503 });
       }
       if (!isGoogleOAuthConfigured(config)) {
-        throw Object.assign(
-          new Error('Google Sign-In is not configured on the server yet.'),
-          { status: 503 }
-        );
+        const reason =
+          config.clientId && config.clientSecret && config.rawRedirectUri && !config.redirectUri
+            ? `GOOGLE_REDIRECT_URI must be a valid URL ending with /api/auth/google/callback.`
+            : 'Google Sign-In is not configured on the server yet.';
+        throw Object.assign(new Error(reason), { status: 503 });
       }
 
       const { state, nonce, csrfToken, returnOrigin } = await createGoogleOAuthState({

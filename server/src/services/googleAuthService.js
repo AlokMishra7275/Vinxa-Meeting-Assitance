@@ -14,17 +14,67 @@ const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
 const HANDOFF_CODE_TTL_MS = 60 * 1000;
 const GOOGLE_HTTP_TIMEOUT_MS = 15000;
 
+export const GOOGLE_CALLBACK_PATH = '/api/auth/google/callback';
+
 let jwksCache = { keys: [], expiresAt: 0 };
 
 export function clearGoogleJwksCache() {
   jwksCache = { keys: [], expiresAt: 0 };
 }
 
+function stripOuterQuotes(value) {
+  return String(value || '')
+    .trim()
+    .replace(/^['"]+|['"]+$/g, '')
+    .trim();
+}
+
+export function normalizeGoogleRedirectUri(
+  rawUri,
+  { isProduction = env.nodeEnv === 'production' || env.isRenderBackend } = {}
+) {
+  const cleaned = stripOuterQuotes(rawUri);
+  if (!cleaned) return '';
+
+  let parsed;
+  try {
+    parsed = new URL(cleaned);
+  } catch {
+    return '';
+  }
+
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return '';
+  }
+
+  const isLocalHost = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+  if (isProduction && !isLocalHost && parsed.protocol === 'http:') {
+    parsed.protocol = 'https:';
+  }
+
+  const normalizedPath = parsed.pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '') || '/';
+  if (normalizedPath !== GOOGLE_CALLBACK_PATH) {
+    return '';
+  }
+
+  parsed.pathname = normalizedPath;
+  parsed.search = '';
+  parsed.hash = '';
+  return parsed.toString();
+}
+
 export function getGoogleOAuthConfig(overrides = {}) {
+  const rawRedirect = overrides?.redirectUri ?? env.googleRedirectUri ?? '';
+  const isProdOverride =
+    typeof overrides?.isProduction === 'boolean'
+      ? overrides.isProduction
+      : env.nodeEnv === 'production' || env.isRenderBackend;
+
   return {
-    clientId: String(overrides?.clientId ?? env.googleClientId ?? '').trim(),
-    clientSecret: String(overrides?.clientSecret ?? env.googleClientSecret ?? '').trim(),
-    redirectUri: String(overrides?.redirectUri ?? env.googleRedirectUri ?? '').trim(),
+    clientId: stripOuterQuotes(overrides?.clientId ?? env.googleClientId ?? ''),
+    clientSecret: stripOuterQuotes(overrides?.clientSecret ?? env.googleClientSecret ?? ''),
+    redirectUri: normalizeGoogleRedirectUri(rawRedirect, { isProduction: isProdOverride }),
+    rawRedirectUri: stripOuterQuotes(rawRedirect),
     clientOrigins: Array.isArray(overrides?.clientOrigins)
       ? overrides.clientOrigins
       : env.clientOrigins,
