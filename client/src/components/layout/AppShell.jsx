@@ -62,6 +62,7 @@ function AppShellLayout() {
   const navigate = useNavigate();
   const location = useLocation();
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [avatarFailed, setAvatarFailed] = useState(false);
 
   const isLiveOrFinalizing =
     status === RECORDING_STATES.RECORDING ||
@@ -154,15 +155,30 @@ function AppShellLayout() {
         </button>
 
         <div className="flex items-center justify-between gap-2 px-3 py-2.5 rounded-lg bg-white/[0.03] border border-white/[0.05]">
-          <div className="min-w-0">
-            <p className="text-sm font-medium text-slate-200 truncate">{user?.name}</p>
-            <p className="text-xs text-slate-400 truncate">{user?.email}</p>
+          <div className="flex items-center gap-2.5 min-w-0">
+            {user?.avatarUrl && !avatarFailed ? (
+              <img
+                src={user.avatarUrl}
+                alt={user.name || 'User avatar'}
+                referrerPolicy="no-referrer"
+                onError={() => setAvatarFailed(true)}
+                className="w-8 h-8 rounded-full object-cover border border-white/15 shrink-0"
+              />
+            ) : (
+              <div className="w-8 h-8 rounded-full bg-indigo-500/20 border border-indigo-500/30 flex items-center justify-center text-xs font-semibold text-indigo-200 shrink-0">
+                {(user?.name || user?.email || 'V').slice(0, 1).toUpperCase()}
+              </div>
+            )}
+            <div className="min-w-0">
+              <p className="text-sm font-medium text-slate-200 truncate">{user?.name}</p>
+              <p className="text-xs text-slate-400 truncate">{user?.email}</p>
+            </div>
           </div>
           <button
             type="button"
             onClick={handleLogout}
             title={t('nav.signOut')}
-            className="p-1.5 rounded-md text-slate-400 hover:text-rose-300 hover:bg-rose-500/10 transition-colors"
+            className="p-1.5 rounded-md text-slate-400 hover:text-rose-300 hover:bg-rose-500/10 transition-colors shrink-0 cursor-pointer"
           >
             <LogOut className="w-4 h-4" />
           </button>

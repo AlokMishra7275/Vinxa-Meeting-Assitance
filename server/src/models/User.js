@@ -19,8 +19,34 @@ const userSchema = new mongoose.Schema(
     },
     passwordHash: {
       type: String,
-      required: true,
+      required: false,
+      default: '',
       select: false,
+    },
+    googleId: {
+      type: String,
+      unique: true,
+      sparse: true,
+      index: true,
+    },
+    authProvider: {
+      type: String,
+      enum: ['local', 'google', 'both'],
+      default: 'local',
+    },
+    emailVerified: {
+      type: Boolean,
+      default: false,
+    },
+    emailVerifiedAt: {
+      type: Date,
+      default: null,
+    },
+    avatarUrl: {
+      type: String,
+      default: '',
+      trim: true,
+      maxlength: 1000,
     },
     preferences: {
       defaultAudioSource: {
@@ -99,6 +125,7 @@ const userSchema = new mongoose.Schema(
 );
 
 userSchema.methods.comparePassword = function comparePassword(plainPassword) {
+  if (!this.passwordHash) return Promise.resolve(false);
   return bcrypt.compare(plainPassword, this.passwordHash);
 };
 

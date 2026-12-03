@@ -89,6 +89,9 @@ export const env = {
   jiraClientSecret: String(process.env.JIRA_CLIENT_SECRET || '').trim(),
   jiraRedirectUri: String(process.env.JIRA_REDIRECT_URI || '').trim(),
   jiraTokenEncryptionKey: String(process.env.JIRA_TOKEN_ENCRYPTION_KEY || '').trim(),
+  googleClientId: String(process.env.GOOGLE_CLIENT_ID || '').trim(),
+  googleClientSecret: String(process.env.GOOGLE_CLIENT_SECRET || '').trim(),
+  googleRedirectUri: String(process.env.GOOGLE_REDIRECT_URI || '').trim(),
   deepgramApiKey: process.env.DEEPGRAM_API_KEY || '',
   aiProvider: (process.env.AI_PROVIDER || 'auto').toLowerCase(),
   geminiApiKey: process.env.GEMINI_API_KEY || '',
@@ -130,6 +133,11 @@ export function getProviderReadiness() {
         env.jiraClientSecret &&
         env.jiraRedirectUri &&
         env.jiraTokenEncryptionKey
+    ),
+    googleOAuthConfigured: Boolean(
+      env.googleClientId &&
+        env.googleClientSecret &&
+        env.googleRedirectUri
     ),
   };
 }

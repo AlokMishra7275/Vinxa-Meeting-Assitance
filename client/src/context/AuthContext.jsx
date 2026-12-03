@@ -49,6 +49,13 @@ export function AuthProvider({ children }) {
     return data.user;
   };
 
+  const exchangeGoogleCode = useCallback(async (code) => {
+    const { data } = await api.post('/auth/google/exchange', { code });
+    localStorage.setItem('vinxa_token', data.token);
+    setUser(data.user);
+    return data.user;
+  }, []);
+
   const logout = () => {
     localStorage.removeItem('vinxa_token');
     setUser(null);
@@ -57,7 +64,9 @@ export function AuthProvider({ children }) {
   const refreshUser = loadUser;
 
   return (
-    <AuthContext.Provider value={{ user, loading, login, register, logout, refreshUser, setUser }}>
+    <AuthContext.Provider
+      value={{ user, loading, login, register, exchangeGoogleCode, logout, refreshUser, setUser }}
+    >
       {children}
     </AuthContext.Provider>
   );
