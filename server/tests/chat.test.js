@@ -467,13 +467,299 @@ test('Case 6 & 7: POST /api/chat validates auth, payload, user ownership filter,
       const okRes = await fetch(`${baseUrl}/api/chat`, {
         method: 'POST',
         headers: headersA,
-        body: JSON.stringify({ message: 'Status update?', Authorization: `Bearer ${userAToken}` }),
+        body: JSON.stringify({ message: 'Status update?' }),
       });
       assert.equal(okRes.status, 200);
       const okBody = await okRes.json();
       assert.equal(okBody.reply, 'Verified answer from Q3 Roadmap Sync.');
+
+      const badMode = await fetch(`${baseUrl}/api/chat`, {
+        method: 'POST',
+        headers: headersA,
+        body: JSON.stringify({ message: 'Status update?', contextMode: 'everything' }),
+      });
+      assert.equal(badMode.status, 400);
+
+      const missingSpecificId = await fetch(`${baseUrl}/api/chat`, {
+        method: 'POST',
+        headers: headersA,
+        body: JSON.stringify({ message: 'Status update?', contextMode: 'specific' }),
+      });
+      assert.equal(missingSpecificId.status, 400);
     });
   } finally {
     findStub.restore();
   }
+});
+
+test('Case 8: Ambiguous meeting references ask user to clarify instead of mixing unrelated meetings', async () => {
+  const ambiguousMeetings = [
+    {
+      _id: new mongoose.Types.ObjectId('650000000000000000000011'),
+      title: 'Mobile Deployment Sync',
+      startedAt: new Date('2026-10-05T10:00:00.000Z'),
+      durationSeconds: 1200,
+      notes: {
+        summary: 'Discussed deployment rollout timeline for iOS.',
+        decisions: ['Approved iOS deployment timeline for Oct 15'],
+        actionItems: [],
+        deadlines: [],
+        highlights: [],
+      },
+      transcript: [
+        {
+          segmentId: 'm1',
+          timestampLabel: '00:01:00',
+          speaker: 'Dana',
+          text: 'Our mobile deployment timeline targets October 15.',
+        },
+      ],
+    },
+    {
+      _id: new mongoose.Types.ObjectId('650000000000000000000012'),
+      title: 'Backend Deployment Sync',
+      startedAt: new Date('2026-10-07T11:00:00.000Z'),
+      durationSeconds: 1500,
+      notes: {
+        summary: 'Discussed deployment rollout timeline for API cluster.',
+        decisions: ['Approved backend deployment timeline for Oct 20'],
+        actionItems: [],
+        deadlines: [],
+        highlights: [],
+      },
+      transcript: [
+        {
+          segmentId: 'b1',
+          timestampLabel: '00:02:00',
+          speaker: 'Leo',
+          text: 'Backend deployment timeline targets October 20.',
+        },
+      ],
+    },
+  ];
+
+  let modelCalled = false;
+  const clarifyResult = await chatWithMeetingsAI(
+    'What did we decide about the deployment timeline?',
+    ambiguousMeetings,
+    {
+      contextMode: 'all',
+      _callModel: async () => {
+        modelCalled = true;
+        return { text: '{}', providerUsed: 'gemini' };
+      },
+    }
+  );
+
+  assert.equal(modelCalled, false, 'Ambiguous match should ask user before calling Gemini');
+  assert.equal(clarifyResult.needsClarification, true);
+  assert.equal(clarifyResult.clarificationCandidates.length, 2);
+  assert.equal(clarifyResult.referencedMeetings.length, 2);
+  assert.match(clarifyResult.reply, /Which meeting did you mean/i);
+  assert.match(clarifyResult.reply, /Mobile Deployment Sync/);
+  assert.match(clarifyResult.reply, /Backend Deployment Sync/);
+
+  // Explicit multi-meeting comparison must NOT trigger clarification
+  let compareCalled = false;
+  const compareResult = await chatWithMeetingsAI(
+    'Compare the deployment timeline across all meetings',
+    ambiguousMeetings,
+    {
+      contextMode: 'all',
+      _callModel: async () => {
+        compareCalled = true;
+        return {
+          text: JSON.stringify({
+            answer: '- Mobile: Oct 15\n- Backend: Oct 20',
+            referencedIndices: [1, 2],
+          }),
+          providerUsed: 'gemini:gemini-3.5-flash-lite',
+        };
+      },
+    }
+  );
+  assert.equal(compareCalled, true);
+  assert.equal(compareResult.needsClarification, false);
+});
+
+test('Case 9 & 11: Explicit specific meeting selection and recent mode strictly isolate context', async () => {
+  const targetId = String(SAMPLE_MEETINGS[0]._id);
+  let capturedPrompt = '';
+
+  const specificResult = await chatWithMeetingsAI(
+    'What did we decide about SSRF checks or launch date?',
+    SAMPLE_MEETINGS,
+    {
+      contextMode: 'specific',
+      explicitMeetingId: targetId,
+      _callModel: async (prompt) => {
+        capturedPrompt = prompt;
+        return {
+          text: JSON.stringify({
+            answer: 'In Q3 Roadmap Sync (2026-10-01), the team approved the v2 launch date for November 15.',
+            referencedIndices: [],
+          }),
+          providerUsed: 'gemini:gemini-3.5-flash-lite',
+        };
+      },
+    }
+  );
+
+  assert.match(capturedPrompt, /Q3 Roadmap Sync/);
+  assert.doesNotMatch(capturedPrompt, /Security Architecture Review/);
+  assert.doesNotMatch(capturedPrompt, /Sprint 14 Retrospective/);
+  assert.equal(specificResult.contextMode, 'specific');
+  assert.equal(specificResult.contextMeetingsCount, 1);
+  assert.equal(specificResult.referencedMeetings.length, 1);
+  assert.equal(specificResult.referencedMeetings[0].meetingId, targetId);
+  assert.equal(specificResult.referencedMeetings[0].title, 'Q3 Roadmap Sync');
+  assert.ok(specificResult.referencedMeetings[0].startedAt);
+
+  // Recent mode limits retrieval pool strictly to most recent meetings (excluding older Sept 15 retro when 4+ meetings exist)
+  const fiveMeetings = [
+    ...SAMPLE_MEETINGS,
+    {
+      _id: new mongoose.Types.ObjectId('650000000000000000000004'),
+      title: 'Very Old Kickoff',
+      startedAt: new Date('2026-01-05T09:00:00.000Z'),
+      durationSeconds: 900,
+      notes: { summary: 'SecretLegacyToken88 discussed here.' },
+      transcript: [{ segmentId: 'old1', timestampLabel: '00:00:05', speaker: 'Bob', text: 'SecretLegacyToken88' }],
+    },
+    {
+      _id: new mongoose.Types.ObjectId('650000000000000000000005'),
+      title: 'Latest Planning',
+      startedAt: new Date('2026-11-20T09:00:00.000Z'),
+      durationSeconds: 900,
+      notes: { summary: 'November planning summary.' },
+      transcript: [],
+    },
+  ];
+
+  let recentPrompt = '';
+  await chatWithMeetingsAI('What happened with SecretLegacyToken88?', fiveMeetings, {
+    contextMode: 'recent',
+    _callModel: async (prompt) => {
+      recentPrompt = prompt;
+      return {
+        text: JSON.stringify({
+          answer: 'I could not find that information in your available meeting records.',
+          referencedIndices: [],
+        }),
+        providerUsed: 'gemini:gemini-3.5-flash-lite',
+      };
+    },
+  });
+  assert.doesNotMatch(recentPrompt, /Very Old Kickoff/);
+  const recordsSection = recentPrompt.split('Available Meeting Records:')[1] || '';
+  assert.doesNotMatch(recordsSection, /SecretLegacyToken88/);
+
+  // Cross-meeting isolation via HTTP POST /api/chat with explicit meetingId
+  const filterStub = mockMeetingFind((filter) =>
+    SAMPLE_MEETINGS.filter(
+      (m) =>
+        filter.ownerId === '6500000000000000000000aa' &&
+        (!filter._id || String(m._id) === String(filter._id))
+    )
+  );
+  const app = express();
+  app.use(express.json());
+  let seenMeetingsInRoute = [];
+  app.use(
+    '/api/chat',
+    createChatRouter({
+      authMiddleware: (req, _res, next) => {
+        req.user = { id: req.headers['x-test-user-id'] };
+        next();
+      },
+      chatFn: async (msg, docs, opts) => {
+        seenMeetingsInRoute = docs;
+        return chatWithMeetingsAI(msg, docs, {
+          ...opts,
+          _callModel: async () => ({
+            text: JSON.stringify({ answer: 'Scoped ok', referencedIndices: [1] }),
+            providerUsed: 'gemini:mock',
+          }),
+        });
+      },
+    })
+  );
+
+  try {
+    await withServer(app, async (baseUrl) => {
+      const res = await fetch(`${baseUrl}/api/chat`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-test-user-id': '6500000000000000000000aa',
+        },
+        body: JSON.stringify({
+          message: 'Summarize this meeting',
+          contextMode: 'specific',
+          meetingId: targetId,
+        }),
+      });
+      assert.equal(res.status, 200);
+      assert.equal(seenMeetingsInRoute.length, 1);
+      assert.equal(String(seenMeetingsInRoute[0]._id), targetId);
+    });
+  } finally {
+    filterStub.restore();
+  }
+});
+
+test('Case 10: Follow-up resolution understands "that meeting", "the previous task", "who was responsible?", and "what about its deadline?"', async () => {
+  let followUpPrompt1 = '';
+  const taskFollowUp = await chatWithMeetingsAI(
+    'Who was responsible for the previous task and what about its deadline?',
+    SAMPLE_MEETINGS,
+    {
+      history: [
+        { role: 'user', content: 'What tasks came out of the roadmap discussion?' },
+        {
+          role: 'assistant',
+          content: 'In Q3 Roadmap Sync, the main action item was completing the mobile offline cache sync.',
+          referencedMeetings: [{ meetingId: String(SAMPLE_MEETINGS[0]._id), title: 'Q3 Roadmap Sync' }],
+        },
+      ],
+      _callModel: async (prompt) => {
+        followUpPrompt1 = prompt;
+        return {
+          text: JSON.stringify({
+            answer: '- **Alice** is responsible for completing mobile offline cache sync, due **2026-10-12** (Q3 Roadmap Sync, 2026-10-01).',
+            referencedIndices: [1],
+          }),
+          providerUsed: 'gemini:gemini-3.5-flash-lite',
+        };
+      },
+    }
+  );
+  assert.equal(taskFollowUp.needsClarification, false);
+  assert.match(followUpPrompt1, /\[Record #1\]\n=== Meeting: "Q3 Roadmap Sync"/);
+  assert.match(taskFollowUp.reply, /Alice/);
+  assert.match(taskFollowUp.reply, /2026-10-12/);
+
+  // Singular "that meeting" after an assistant turn referencing 2 meetings should ask which meeting
+  const multiAnchorFollowUp = await chatWithMeetingsAI(
+    'What else was agreed in that meeting?',
+    SAMPLE_MEETINGS,
+    {
+      history: [
+        { role: 'user', content: 'Compare decisions across our last two meetings' },
+        {
+          role: 'assistant',
+          content: 'Security Architecture Review approved SSRF checks, and Q3 Roadmap Sync approved November 15.',
+          referencedMeetings: [
+            { meetingId: String(SAMPLE_MEETINGS[1]._id), title: 'Security Architecture Review' },
+            { meetingId: String(SAMPLE_MEETINGS[0]._id), title: 'Q3 Roadmap Sync' },
+          ],
+        },
+      ],
+      _callModel: async () => {
+        throw new Error('Should ask for clarification before calling Gemini');
+      },
+    }
+  );
+  assert.equal(multiAnchorFollowUp.needsClarification, true);
+  assert.equal(multiAnchorFollowUp.clarificationCandidates.length, 2);
 });

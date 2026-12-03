@@ -8,11 +8,12 @@ export function createChatRouter({ chatFn = chatWithMeetingsAI, authMiddleware =
   const router = Router();
   router.use(authMiddleware);
 
-  const MAX_MESSAGE_LENGTH = 2000;
+const MAX_MESSAGE_LENGTH = 2000;
+const VALID_CONTEXT_MODES = new Set(['all', 'recent', 'specific']);
 
   router.post('/', async (req, res) => {
   try {
-    const { message, history = [], meetingId = null } = req.body || {};
+    const { message, history = [], meetingId = null, contextMode = 'all' } = req.body || {};
 
     if (typeof message !== 'string' || !message.trim()) {
       return res.status(400).json({ error: 'A question or message is required.' });
@@ -26,15 +27,33 @@ export function createChatRouter({ chatFn = chatWithMeetingsAI, authMiddleware =
     if (history !== undefined && !Array.isArray(history)) {
       return res.status(400).json({ error: 'Conversation history must be an array.' });
     }
-    if (meetingId !== null && meetingId !== undefined && meetingId !== '') {
-      if (!mongoose.isValidObjectId(meetingId)) {
-        return res.status(400).json({ error: 'Invalid meeting ID.' });
+    if (contextMode !== null && contextMode !== undefined && contextMode !== '') {
+      if (!VALID_CONTEXT_MODES.has(String(contextMode))) {
+        return res.status(400).json({ error: 'Invalid context mode.' });
       }
     }
 
+    const cleanMeetingId =
+      meetingId !== null && meetingId !== undefined && meetingId !== '' ? String(meetingId).trim() : null;
+    if (cleanMeetingId && !mongoose.isValidObjectId(cleanMeetingId)) {
+      return res.status(400).json({ error: 'Invalid meeting ID.' });
+    }
+
+    const effectiveMode = cleanMeetingId
+      ? 'specific'
+      : contextMode === 'specific'
+        ? 'specific'
+        : contextMode === 'recent'
+          ? 'recent'
+          : 'all';
+
+    if (effectiveMode === 'specific' && !cleanMeetingId) {
+      return res.status(400).json({ error: 'Please select a specific meeting.' });
+    }
+
     const filter = { ownerId: req.user.id };
-    if (meetingId) {
-      filter._id = meetingId;
+    if (cleanMeetingId) {
+      filter._id = cleanMeetingId;
     }
 
     const meetings = [];
@@ -48,11 +67,15 @@ export function createChatRouter({ chatFn = chatWithMeetingsAI, authMiddleware =
       meetings.push(doc);
     }
 
-    if (meetingId && meetings.length === 0) {
+    if (cleanMeetingId && meetings.length === 0) {
       return res.status(404).json({ error: 'Meeting not found.' });
     }
 
-    const result = await chatFn(cleanMessage, meetings, { history });
+    const result = await chatFn(cleanMessage, meetings, {
+      history,
+      contextMode: effectiveMode,
+      explicitMeetingId: cleanMeetingId,
+    });
     return res.json(result);
   } catch (err) {
     const rawMsg = err?.message || 'Unable to process meeting chat request.';

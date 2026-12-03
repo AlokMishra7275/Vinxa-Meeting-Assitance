@@ -11,6 +11,8 @@ import {
   Bot,
   User as UserIcon,
   AlertCircle,
+  Calendar,
+  Layers,
 } from 'lucide-react';
 import { api } from '../services/api.js';
 import { useI18n } from '../context/I18nContext.jsx';
@@ -89,6 +91,10 @@ export function SearchPage() {
   const [chatInput, setChatInput] = useState('');
   const [chatLoading, setChatLoading] = useState(false);
   const [chatError, setChatError] = useState('');
+  const [contextMode, setContextMode] = useState('all'); // 'all' | 'recent' | 'specific'
+  const [selectedMeetingId, setSelectedMeetingId] = useState('');
+  const [userMeetings, setUserMeetings] = useState([]);
+  const [meetingsLoaded, setMeetingsLoaded] = useState(false);
   const chatBottomRef = useRef(null);
   const textareaRef = useRef(null);
 
@@ -100,14 +106,49 @@ export function SearchPage() {
   const [error, setError] = useState('');
 
   useEffect(() => {
+    let cancelled = false;
+    api
+      .get('/meetings?sort=newest')
+      .then(({ data }) => {
+        if (cancelled) return;
+        const list = Array.isArray(data?.meetings) ? data.meetings : [];
+        setUserMeetings(list);
+        if (list.length > 0) {
+          setSelectedMeetingId((prev) => prev || list[0]._id);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setUserMeetings([]);
+      })
+      .finally(() => {
+        if (!cancelled) setMeetingsLoaded(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
     if (activeTab === 'chat') {
       chatBottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
     }
   }, [messages.length, chatLoading, activeTab]);
 
-  const sendChatMessage = async (overrideText = null) => {
+  const sendChatMessage = async (
+    overrideText = null,
+    { modeOverride = null, meetingIdOverride = null } = {}
+  ) => {
     const text = String(overrideText !== null ? overrideText : chatInput).trim();
     if (!text || chatLoading) return;
+
+    const effectiveMode = modeOverride || contextMode;
+    const effectiveMeetingId =
+      effectiveMode === 'specific' ? meetingIdOverride || selectedMeetingId : null;
+
+    if (effectiveMode === 'specific' && !effectiveMeetingId) {
+      setChatError('Please select a specific meeting before sending your question.');
+      return;
+    }
 
     const userMsg = {
       id: `u-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -118,7 +159,18 @@ export function SearchPage() {
     const historyPayload = messages
       .filter((m) => !m.isError)
       .slice(-10)
-      .map((m) => ({ role: m.role, content: m.content }));
+      .map((m) => ({
+        role: m.role,
+        content: m.content,
+        ...(m.role === 'assistant' && m.referencedMeetings?.length
+          ? {
+              referencedMeetings: m.referencedMeetings.map((rm) => ({
+                meetingId: rm.meetingId,
+                title: rm.title,
+              })),
+            }
+          : {}),
+      }));
 
     setMessages((prev) => [...prev, userMsg]);
     if (overrideText === null) setChatInput('');
@@ -126,16 +178,22 @@ export function SearchPage() {
     setChatLoading(true);
 
     try {
-      const { data } = await api.post('/chat', {
+      const payload = {
         message: text,
         history: historyPayload,
-      });
+        contextMode: effectiveMode,
+        ...(effectiveMeetingId ? { meetingId: effectiveMeetingId } : {}),
+      };
+      const { data } = await api.post('/chat', payload);
 
       const assistantMsg = {
         id: `a-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         role: 'assistant',
         content: data.reply || 'No response received.',
         referencedMeetings: data.referencedMeetings || [],
+        clarificationCandidates: data.clarificationCandidates || [],
+        needsClarification: Boolean(data.needsClarification),
+        originalQuestion: text,
         citations: data.citations || [],
         totalMeetingsScanned: data.totalMeetingsScanned ?? null,
       };
@@ -149,6 +207,16 @@ export function SearchPage() {
       setChatLoading(false);
       textareaRef.current?.focus();
     }
+  };
+
+  const handleSelectClarificationCandidate = (candidate, originalQuestion) => {
+    setContextMode('specific');
+    setSelectedMeetingId(candidate.meetingId);
+    const followUpPrompt = originalQuestion || `Summarize key points from ${candidate.title}`;
+    sendChatMessage(followUpPrompt, {
+      modeOverride: 'specific',
+      meetingIdOverride: candidate.meetingId,
+    });
   };
 
   const handleChatKeyDown = (e) => {
@@ -298,6 +366,30 @@ export function SearchPage() {
                       <div className="max-w-[88%] sm:max-w-[82%] p-4 rounded-2xl rounded-bl-sm bg-[#090d16] border border-white/[0.08] space-y-3 min-w-0">
                         <FormattedChatText content={msg.content} />
 
+                        {msg.needsClarification && msg.clarificationCandidates?.length > 0 && (
+                          <div className="pt-2 border-t border-white/[0.06] flex flex-wrap items-center gap-1.5">
+                            <span className="text-[11px] font-medium text-amber-300 mr-1">
+                              Clarify scope:
+                            </span>
+                            {msg.clarificationCandidates.map((cand) => (
+                              <button
+                                key={`clarify-${cand.meetingId}`}
+                                type="button"
+                                disabled={chatLoading}
+                                onClick={() =>
+                                  handleSelectClarificationCandidate(cand, msg.originalQuestion)
+                                }
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-[11px] text-amber-200 transition-colors cursor-pointer disabled:opacity-50"
+                              >
+                                <span className="truncate max-w-[180px]">{cand.title}</span>
+                                <span className="text-amber-300/75">
+                                  ({formatMeetingDate(cand.startedAt)})
+                                </span>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+
                         {msg.referencedMeetings?.length > 0 && (
                           <div className="pt-2 border-t border-white/[0.06] flex flex-wrap items-center gap-1.5">
                             <span className="text-[11px] font-medium text-slate-400 mr-1">
@@ -327,8 +419,12 @@ export function SearchPage() {
                                 to={`/app/meetings/${c.meetingId}?ts=${encodeURIComponent(c.timestampLabel || '')}${
                                   c.segmentId ? `&segment=${encodeURIComponent(c.segmentId)}` : ''
                                 }`}
-                                className="p-2.5 rounded-xl bg-[#0e1422] hover:border-indigo-500/40 border border-white/[0.06] text-[11px] space-y-0.5 transition-colors"
+                                className="p-2.5 rounded-xl bg-[#0e1422] hover:border-indigo-500/40 border border-white/[0.06] text-[11px] space-y-1 transition-colors"
                               >
+                                <div className="flex items-center justify-between gap-2 text-[10px] text-slate-400">
+                                  <span className="truncate">{c.title}</span>
+                                  <span className="shrink-0">{formatMeetingDate(c.startedAt)}</span>
+                                </div>
                                 <div className="flex items-center justify-between gap-2">
                                   <span className="font-medium text-slate-200 truncate">
                                     {c.speaker}
@@ -386,8 +482,69 @@ export function SearchPage() {
             </div>
           )}
 
-          {/* Chat Composer */}
-          <div className="p-3 sm:p-4 border-t border-white/[0.07] bg-[#0c111d]">
+          {/* Optional Meeting Context Selector + Chat Composer */}
+          <div className="p-3 sm:p-4 border-t border-white/[0.07] bg-[#0c111d] space-y-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-400 mr-1">
+                <Layers className="w-3.5 h-3.5 text-indigo-400" />
+                <span>Context:</span>
+              </div>
+              <div
+                role="group"
+                aria-label="Meeting context scope"
+                className="inline-flex flex-wrap items-center gap-1.5"
+              >
+                {[
+                  { id: 'all', label: 'All Meetings' },
+                  { id: 'recent', label: 'Recent Meetings' },
+                  { id: 'specific', label: 'Specific Meeting' },
+                ].map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    data-testid={`context-mode-${opt.id}`}
+                    onClick={() => {
+                      setContextMode(opt.id);
+                      if (opt.id === 'specific' && !selectedMeetingId && userMeetings.length > 0) {
+                        setSelectedMeetingId(userMeetings[0]._id);
+                      }
+                    }}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors cursor-pointer ${
+                      contextMode === opt.id
+                        ? 'bg-indigo-600/25 border-indigo-500/50 text-indigo-200'
+                        : 'bg-[#090d16] border-white/[0.08] text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+
+              {contextMode === 'specific' && (
+                <div className="flex items-center gap-1.5 w-full sm:w-auto sm:flex-1 sm:min-w-[220px] sm:max-w-xs">
+                  <Calendar className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                  <select
+                    aria-label="Select specific meeting"
+                    data-testid="specific-meeting-select"
+                    value={selectedMeetingId}
+                    onChange={(e) => setSelectedMeetingId(e.target.value)}
+                    disabled={!meetingsLoaded || userMeetings.length === 0}
+                    className="w-full px-2.5 py-1 rounded-lg bg-[#090d16] border border-white/[0.1] text-xs text-slate-100 focus:outline-none focus:border-indigo-500/60"
+                  >
+                    {userMeetings.length === 0 ? (
+                      <option value="">No recorded meetings available</option>
+                    ) : (
+                      userMeetings.map((m) => (
+                        <option key={m._id} value={m._id}>
+                          {m.title} ({formatMeetingDate(m.startedAt)})
+                        </option>
+                      ))
+                    )}
+                  </select>
+                </div>
+              )}
+            </div>
+
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -407,7 +564,11 @@ export function SearchPage() {
               />
               <button
                 type="submit"
-                disabled={chatLoading || !chatInput.trim()}
+                disabled={
+                  chatLoading ||
+                  !chatInput.trim() ||
+                  (contextMode === 'specific' && !selectedMeetingId)
+                }
                 aria-label="Send message"
                 className="inline-flex items-center justify-center gap-1.5 h-[44px] px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-medium transition-colors shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
               >

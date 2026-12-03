@@ -1100,6 +1100,47 @@ Return valid JSON:
 
 const MAX_CHAT_HISTORY_TURNS = 10;
 const MAX_CHAT_CONTEXT_CHARS = 28000;
+const RECENT_MODE_MEETING_LIMIT = 4;
+
+const GENERIC_OVERVIEW_TERMS = new Set([
+  'task',
+  'tasks',
+  'action',
+  'item',
+  'items',
+  'pending',
+  'completed',
+  'responsible',
+  'owner',
+  'complete',
+  'completing',
+  'deadline',
+  'deadlines',
+  'due',
+  'decision',
+  'decisions',
+  'decided',
+  'blocker',
+  'blockers',
+  'risk',
+  'risks',
+  'issue',
+  'issues',
+  'highlight',
+  'highlights',
+  'mentioned',
+  'discussed',
+  'meeting',
+  'meetings',
+  'call',
+  'calls',
+  'sync',
+  'said',
+  'say',
+  'summary',
+  'summarize',
+  'happened',
+]);
 
 function detectChatIntents(text = '') {
   const q = String(text || '');
@@ -1109,7 +1150,46 @@ function detectChatIntents(text = '') {
     wantsDecisions: /\b(decision|decisions|decided|agreed|approve|approved|conclude|concluded)\b/i.test(q),
     wantsBlockers: /\b(blocker|blockers|risk|risks|issue|issues|problem|problems|challenge|challenges|highlight|highlights)\b/i.test(q),
     wantsMultiSummary: /\b(all|across|compare|comparison|between|summarize|summary|overview|every|last|recent|previous)\b/i.test(q),
+    wantsMultiScope:
+      /\b(all|across|compare|comparison|between|every|each|both|overall|last\s+\d+|last\s+(?:two|three|four|five|six|seven|eight|nine|ten)|recent\s+meetings|previous\s+meetings)\b/i.test(
+        q
+      ),
+    hasSingularMeetingRef: /\b(that meeting|this meeting|the meeting|same meeting|that call|this call|that sync|previous meeting|earlier meeting|which meeting|a meeting)\b/i.test(
+      q
+    ),
+    hasFollowUpRef:
+      /\b(that meeting|this meeting|the meeting|same meeting|that call|that sync|previous meeting|earlier meeting|the previous task|that task|same task|previous task|previous action item|who was responsible|who owns that|what about (?:its|the) deadline|and the deadline|its deadline|their deadline|when is it due|what else|anything else|it|its|that|this|those|them|they|he|she)\b/i.test(
+        q
+      ),
   };
+}
+
+function resolveAnchorMeetingsFromHistory(sanitizedHistory, meetings) {
+  const byId = new Map(meetings.map((m) => [String(m._id), m]));
+  const anchorIds = new Set();
+
+  // Check most recent turns first for explicit referencedMeetings metadata or title mentions
+  for (let i = sanitizedHistory.length - 1; i >= 0; i -= 1) {
+    const turn = sanitizedHistory[i];
+    if (Array.isArray(turn.referencedMeetings) && turn.referencedMeetings.length > 0) {
+      for (const ref of turn.referencedMeetings) {
+        const refId = String(ref?.meetingId || ref || '');
+        if (byId.has(refId)) anchorIds.add(refId);
+      }
+      if (anchorIds.size > 0) break;
+    }
+
+    const lowerContent = turn.content.toLowerCase();
+    for (const m of meetings) {
+      const titleLower = String(m.title || '').trim().toLowerCase();
+      if (titleLower.length >= 4 && lowerContent.includes(titleLower)) {
+        anchorIds.add(String(m._id));
+      }
+    }
+    if (anchorIds.size > 0) break;
+  }
+
+  return anchorIds;
 }
 
 function buildCompactMeetingContext(meeting, matchingSegments = [], { compactOnly = false } = {}) {
@@ -1158,15 +1238,31 @@ Decisions Count: ${(notes.decisions || []).length} | Action Items Count: ${actio
     .join('\n');
 }
 
+function serializeMeetingSummaryRef(meeting) {
+  return {
+    meetingId: String(meeting._id),
+    title: meeting.title,
+    startedAt: meeting.startedAt,
+    durationSeconds: meeting.durationSeconds,
+  };
+}
+
+function formatIsoDateShort(dateVal) {
+  if (!dateVal) return 'Unknown date';
+  const d = new Date(dateVal);
+  return Number.isNaN(d.getTime()) ? 'Unknown date' : d.toISOString().slice(0, 10);
+}
+
 /**
  * Conversational AI meeting assistant backed by Gemini (`callConfiguredModel`).
- * Retrieves the most relevant user meetings using recency, structural intent, and keywords,
- * includes bounded chat history for follow-ups, and enforces strict zero-hallucination rules.
+ * Supports explicit context selection (All / Recent / Specific meeting), follow-up
+ * resolution across assistant & user history, ambiguity clarification prompts, and
+ * strict zero-hallucination grounding with source meeting citations.
  */
 export async function chatWithMeetingsAI(
   message,
   meetings = [],
-  { history = [], _callModel = null } = {}
+  { history = [], contextMode = 'all', explicitMeetingId = null, _callModel = null } = {}
 ) {
   const cleanMessage = String(message || '').trim();
   if (!cleanMessage) {
@@ -1175,12 +1271,21 @@ export async function chatWithMeetingsAI(
     throw err;
   }
 
+  const normalizedMode = explicitMeetingId
+    ? 'specific'
+    : contextMode === 'recent'
+      ? 'recent'
+      : 'all';
+
   if (!Array.isArray(meetings) || meetings.length === 0) {
     return {
       reply:
         'You do not have any recorded meetings yet. Record a meeting first and then ask me about decisions, action items, deadlines, or discussions.',
       referencedMeetings: [],
       citations: [],
+      needsClarification: false,
+      clarificationCandidates: [],
+      contextMode: normalizedMode,
       totalMeetingsScanned: 0,
       contextMeetingsCount: 0,
       providerUsed: 'none',
@@ -1193,22 +1298,83 @@ export async function chatWithMeetingsAI(
     .map((h) => ({
       role: h.role,
       content: h.content.trim().slice(0, 1500),
+      referencedMeetings: Array.isArray(h.referencedMeetings)
+        ? h.referencedMeetings
+            .slice(0, 8)
+            .map((rm) => ({
+              meetingId: String(rm?.meetingId || '').trim(),
+              title: String(rm?.title || '').trim(),
+            }))
+            .filter((rm) => rm.meetingId || rm.title)
+        : [],
     }));
 
-  const recentUserText = sanitizedHistory
-    .filter((h) => h.role === 'user')
-    .slice(-2)
+  const sortedByDateAll = [...meetings].sort(
+    (a, b) => new Date(b.startedAt || b.createdAt || 0) - new Date(a.startedAt || a.createdAt || 0)
+  );
+
+  // Restrict candidate pool strictly according to explicit meeting selection or contextMode
+  let candidateMeetings = sortedByDateAll;
+  if (explicitMeetingId) {
+    candidateMeetings = sortedByDateAll.filter(
+      (m) => String(m._id) === String(explicitMeetingId)
+    );
+  } else if (normalizedMode === 'recent') {
+    const requestedRecent = extractRecencyCount(cleanMessage);
+    const limit = requestedRecent > 0 ? Math.min(8, Math.max(RECENT_MODE_MEETING_LIMIT, requestedRecent)) : RECENT_MODE_MEETING_LIMIT;
+    candidateMeetings = sortedByDateAll.slice(0, limit);
+  }
+
+  if (candidateMeetings.length === 0) {
+    return {
+      reply: 'I could not find the selected meeting in your records.',
+      referencedMeetings: [],
+      citations: [],
+      needsClarification: false,
+      clarificationCandidates: [],
+      contextMode: normalizedMode,
+      totalMeetingsScanned: meetings.length,
+      contextMeetingsCount: 0,
+      providerUsed: 'none',
+    };
+  }
+
+  const intents = detectChatIntents(cleanMessage);
+  const directTerms = extractSearchTerms(cleanMessage);
+  const specificTopicTerms = directTerms.filter((term) => !GENERIC_OVERVIEW_TERMS.has(term));
+  const lastTwoTurnsText = sanitizedHistory
+    .slice(-4)
     .map((h) => h.content)
     .join(' ');
-  const combinedForRetrieval = `${recentUserText} ${cleanMessage}`.trim();
+  const isFollowUpQuery =
+    sanitizedHistory.length > 0 &&
+    (intents.hasFollowUpRef || directTerms.length <= 2 || specificTopicTerms.length === 0);
+
+  const combinedForRetrieval = isFollowUpQuery
+    ? `${lastTwoTurnsText} ${cleanMessage}`.trim()
+    : cleanMessage;
 
   const terms = extractSearchTerms(combinedForRetrieval);
-  const directTerms = extractSearchTerms(cleanMessage);
-  const recencyCount = Math.max(
-    extractRecencyCount(cleanMessage),
-    sanitizedHistory.length > 0 ? extractRecencyCount(combinedForRetrieval) : 0
+  const directRecencyCount = extractRecencyCount(cleanMessage);
+  const recencyCount =
+    directRecencyCount > 0 || !isFollowUpQuery || intents.hasSingularMeetingRef
+      ? directRecencyCount
+      : extractRecencyCount(combinedForRetrieval);
+
+  const directTitleMatchIds = new Set(
+    candidateMeetings
+      .filter((m) => {
+        const t = String(m.title || '').trim().toLowerCase();
+        return t.length >= 4 && cleanMessage.toLowerCase().includes(t);
+      })
+      .map((m) => String(m._id))
   );
-  const intents = detectChatIntents(cleanMessage);
+
+  const priorAnchorIds =
+    !explicitMeetingId && isFollowUpQuery && directTitleMatchIds.size === 0 && !intents.wantsMultiScope && recencyCount === 0
+      ? resolveAnchorMeetingsFromHistory(sanitizedHistory, candidateMeetings)
+      : new Set();
+
   const hasBroadIntent =
     intents.wantsTasks ||
     intents.wantsDeadlines ||
@@ -1216,14 +1382,12 @@ export async function chatWithMeetingsAI(
     intents.wantsBlockers ||
     intents.wantsMultiSummary;
 
-  const sortedByDate = [...meetings].sort(
-    (a, b) => new Date(b.startedAt || b.createdAt || 0) - new Date(a.startedAt || a.createdAt || 0)
-  );
   const recencyIds = new Set(
-    recencyCount > 0 ? sortedByDate.slice(0, recencyCount).map((m) => String(m._id)) : []
+    recencyCount > 0 ? candidateMeetings.slice(0, recencyCount).map((m) => String(m._id)) : []
   );
 
-  const scored = sortedByDate.map((m) => {
+  const scored = candidateMeetings.map((m) => {
+    const idStr = String(m._id);
     const notes = m.notes || {};
     const titleLower = String(m.title || '').toLowerCase();
     const notesText = [
@@ -1245,7 +1409,7 @@ export async function chatWithMeetingsAI(
       if (titleLower.includes(term)) score += 5;
       if (notesText.includes(term)) score += 3;
     }
-    if (score === 0 && sanitizedHistory.length > 0) {
+    if (isFollowUpQuery && (score === 0 || directTerms.length <= 3)) {
       for (const term of terms) {
         if (titleLower.includes(term)) score += 3;
         if (notesText.includes(term)) score += 2;
@@ -1274,7 +1438,9 @@ export async function chatWithMeetingsAI(
     ) {
       score += 4;
     }
-    if (recencyIds.has(String(m._id))) score += 25;
+    if (recencyIds.has(idStr)) score += 25;
+    if (directTitleMatchIds.has(idStr)) score += 30;
+    if (priorAnchorIds.has(idStr)) score += 20;
 
     return { meeting: m, score, matchingSegments };
   });
@@ -1287,17 +1453,87 @@ export async function chatWithMeetingsAI(
     );
   });
 
-  const maxToSelect = Math.min(8, Math.max(recencyCount || 0, 6));
+  // Ambiguity check: ask the user instead of merging unrelated meetings when
+  // multiple meetings tie or score closely on an ambiguous / singular query
+  if (
+    !explicitMeetingId &&
+    !intents.wantsMultiScope &&
+    directTitleMatchIds.size !== 1 &&
+    recencyCount === 0 &&
+    scored.length >= 2
+  ) {
+    const ambiguousPriorFollowUp =
+      intents.hasSingularMeetingRef && priorAnchorIds.size >= 2;
+
+    const top = scored[0];
+    const second = scored[1];
+    const closeScores =
+      top.score >= 3 &&
+      second.score >= 3 &&
+      top.score - second.score <= 2 &&
+      second.score >= top.score * 0.75;
+
+    const isFocusedAmbiguousQuery =
+      specificTopicTerms.length >= 1 || intents.hasSingularMeetingRef;
+
+    // Exclude already-unambiguous single-anchor follow-up unless query itself asks about a shared topic across meetings
+    const notSingleAnchoredFollowUp =
+      priorAnchorIds.size !== 1 || intents.hasSingularMeetingRef && priorAnchorIds.size >= 2;
+
+    if (ambiguousPriorFollowUp || (closeScores && isFocusedAmbiguousQuery && notSingleAnchoredFollowUp)) {
+      const candidates = (
+        ambiguousPriorFollowUp
+          ? scored.filter((item) => priorAnchorIds.has(String(item.meeting._id)))
+          : scored.filter(
+              (item) =>
+                item.score >= 3 &&
+                top.score - item.score <= 2 &&
+                item.score >= top.score * 0.75
+            )
+      )
+        .slice(0, 4)
+        .map((item) => item.meeting);
+
+      if (candidates.length >= 2) {
+        const candidateRefs = candidates.map(serializeMeetingSummaryRef);
+        const bulletList = candidates
+          .map((m) => `- **${m.title}** (${formatIsoDateShort(m.startedAt)})`)
+          .join('\n');
+
+        return {
+          reply: `Multiple meetings match your question closely. Which meeting did you mean?\n${bulletList}\n\nPlease reply with the meeting name or select a specific meeting above so I don't mix unrelated details.`,
+          referencedMeetings: candidateRefs,
+          clarificationCandidates: candidateRefs,
+          needsClarification: true,
+          citations: [],
+          contextMode: normalizedMode,
+          totalMeetingsScanned: meetings.length,
+          contextMeetingsCount: candidates.length,
+          providerUsed: 'clarification',
+        };
+      }
+    }
+  }
+
+  const maxToSelect = explicitMeetingId ? 1 : Math.min(8, Math.max(recencyCount || 0, 6));
   let selected = [];
-  if (recencyCount > 0) {
-    selected = scored.filter((item) => recencyIds.has(String(item.meeting._id)) || item.score > 4).slice(0, maxToSelect);
+  if (explicitMeetingId) {
+    selected = scored.slice(0, 1);
+  } else if (recencyCount > 0) {
+    selected = scored
+      .filter((item) => recencyIds.has(String(item.meeting._id)) || item.score > 4)
+      .slice(0, maxToSelect);
+  } else if (priorAnchorIds.size > 0 && !intents.wantsMultiScope) {
+    selected = scored
+      .filter((item) => priorAnchorIds.has(String(item.meeting._id)) || item.score >= 8)
+      .slice(0, maxToSelect);
   } else {
     selected = scored.filter((item) => item.score > 0).slice(0, maxToSelect);
   }
 
   let noDirectMatches = false;
   if (selected.length === 0) {
-    noDirectMatches = !hasBroadIntent && sanitizedHistory.length === 0;
+    noDirectMatches = !hasBroadIntent && sanitizedHistory.length === 0 && !explicitMeetingId;
     selected = scored.slice(0, hasBroadIntent || sanitizedHistory.length > 0 ? 4 : 3);
   }
 
@@ -1320,9 +1556,21 @@ export async function chatWithMeetingsAI(
   const historySection =
     sanitizedHistory.length > 0
       ? sanitizedHistory
-          .map((turn) => `${turn.role === 'user' ? 'User' : 'Assistant'}: ${turn.content}`)
+          .map((turn) => {
+            const refSuffix =
+              turn.referencedMeetings?.length > 0
+                ? ` [Referenced: ${turn.referencedMeetings.map((r) => r.title || r.meetingId).join(', ')}]`
+                : '';
+            return `${turn.role === 'user' ? 'User' : 'Assistant'}: ${turn.content}${refSuffix}`;
+          })
           .join('\n')
       : 'None (start of conversation)';
+
+  const scopeNote = explicitMeetingId
+    ? `Context Scope: Restricted strictly to the single selected meeting "${includedPool[0]?.meeting?.title || 'Selected Meeting'}".`
+    : normalizedMode === 'recent'
+      ? `Context Scope: Recent meetings (${includedPool.length} most recent).`
+      : `Context Scope: All user meetings (Total user meetings: ${meetings.length}, Retrieved below: ${includedPool.length}).`;
 
   const prompt = `You are Vinxa AI, an intelligent conversational meeting assistant.
 Answer the user's latest question accurately using ONLY the retrieved meeting records below and the prior conversation turns.
@@ -1330,11 +1578,12 @@ Answer the user's latest question accurately using ONLY the retrieved meeting re
 STRICT GROUNDING & RESPONSE RULES:
 1. Give direct, concise, professional answers.
 2. Use bullet points ("- ...") when listing multiple points, decisions, tasks, deadlines, or comparisons.
-3. Cite meeting titles and dates wherever possible, and speakers/timestamps ([HH:MM:SS]) when citing discussions.
-4. Clearly distinguish confirmed decisions from suggestions, discussions, or open questions.
-5. For multi-meeting or comparison questions, compare all relevant meetings explicitly.
-6. NEVER invent facts, decisions, task owners, or deadlines. Use "Unassigned" or "Not specified" if absent.
-7. If the requested information is NOT present in the provided meeting records, state clearly: "I could not find that information in your available meeting records."
+3. Always mention the source meeting title(s) and date(s) in your answer, and cite speakers/timestamps ([HH:MM:SS]) when referencing discussions.
+4. Resolve follow-up references ("that meeting", "the previous task", "who was responsible?", "what about its deadline?") using Conversation History and its referenced meetings.
+5. Clearly distinguish confirmed decisions from suggestions, discussions, or open questions.
+6. For multi-meeting or comparison questions, compare all relevant meetings explicitly.
+7. NEVER invent facts, decisions, task owners, or deadlines. Use "Unassigned" or "Not specified" if absent.
+8. If the requested information is NOT present in the provided meeting records, state clearly: "I could not find that information in your available meeting records."
 
 Conversation History:
 ${historySection}
@@ -1342,7 +1591,8 @@ ${historySection}
 Latest User Question:
 ${cleanMessage}
 
-Available Meeting Records (Total user meetings: ${meetings.length}, Retrieved below: ${includedPool.length}):
+${scopeNote}
+Available Meeting Records:
 ${contextBlocks.join('\n\n')}
 
 Return ONLY valid JSON matching this schema:
@@ -1367,6 +1617,7 @@ Where "referencedIndices" is an array of 1-based Record numbers ([Record #1], et
     String(text || '').trim() ||
     'I could not generate an answer from the available meeting records.';
 
+  const notFoundReply = /could not find that information/i.test(reply);
   let referencedPool = includedPool;
   if (Array.isArray(parsed?.referencedIndices)) {
     const validIdx = parsed.referencedIndices
@@ -1375,18 +1626,15 @@ Where "referencedIndices" is an array of 1-based Record numbers ([Record #1], et
     if (validIdx.length > 0) {
       referencedPool = [...new Set(validIdx)].map((idx) => includedPool[idx]);
     } else if (parsed.referencedIndices.length === 0) {
-      referencedPool = [];
+      referencedPool = explicitMeetingId && !notFoundReply ? includedPool : [];
     }
   } else if (noDirectMatches) {
     referencedPool = [];
+  } else if (explicitMeetingId && !notFoundReply) {
+    referencedPool = includedPool;
   }
 
-  const referencedMeetings = referencedPool.map(({ meeting }) => ({
-    meetingId: String(meeting._id),
-    title: meeting.title,
-    startedAt: meeting.startedAt,
-    durationSeconds: meeting.durationSeconds,
-  }));
+  const referencedMeetings = referencedPool.map(({ meeting }) => serializeMeetingSummaryRef(meeting));
 
   const citations = referencedPool.flatMap(({ meeting, matchingSegments }) =>
     (matchingSegments || []).slice(0, 3).map((seg) => ({
@@ -1404,7 +1652,10 @@ Where "referencedIndices" is an array of 1-based Record numbers ([Record #1], et
   return {
     reply,
     referencedMeetings,
+    clarificationCandidates: [],
+    needsClarification: false,
     citations,
+    contextMode: normalizedMode,
     totalMeetingsScanned: meetings.length,
     contextMeetingsCount: includedPool.length,
     providerUsed: providerUsed || 'gemini',
