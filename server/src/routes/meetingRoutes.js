@@ -6,11 +6,19 @@ import { User } from '../models/User.js';
 import { requireAuth } from '../middleware/auth.js';
 import {
   generateMeetingNotes,
+  generateMeetingSummary,
   runMinimalGeminiDiagnostic,
   sanitizeProviderText,
   searchMeetingsWithAI,
   translateTranscriptSegments,
 } from '../services/aiService.js';
+import {
+  finalizeRecordedMeeting,
+  mergeTranscriptSegments,
+  persistAudioChunk,
+  persistAudioChunkBatch,
+  recordInterruptionGap,
+} from '../services/recordingPersistenceService.js';
 import { dispatchActionItemWebhook } from '../services/webhookService.js';
 import { resolveSharePolicy } from './shareRoutes.js';
 import { normalizeOutputLanguage, normalizeTranscriptLanguage } from '../config/languages.js';
@@ -292,6 +300,22 @@ router.get('/ai-diagnostic', async (_req, res) => {
   } catch (err) {
     const safeError = sanitizeProviderText(err?.message || 'AI diagnostic failed.');
     return res.status(500).json({ error: safeError });
+  }
+});
+
+// Get latest active or interrupted recording session for automatic recovery
+router.get('/active', async (req, res) => {
+  try {
+    const meeting = await Meeting.findOne({
+      ownerId: req.user.id,
+      status: { $in: ['recording', 'paused'] },
+    })
+      .sort({ updatedAt: -1 })
+      .lean();
+    return res.json({ meeting: meeting || null });
+  } catch (err) {
+    console.error('[Meetings] Active recovery lookup error:', err);
+    return res.status(500).json({ error: 'Failed to check active recording sessions.' });
   }
 });
 
@@ -677,8 +701,114 @@ router.post('/:id/translate', async (req, res) => {
   }
 });
 
-// Regenerate AI notes from saved transcript (preserving manual highlights & original transcript)
-router.post('/:id/regenerate', async (req, res) => {
+// Upload queued or incremental audio chunks with sequence deduplication
+router.post('/:id/audio-chunks', async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) {
+    return res.status(400).json({ error: 'Invalid meeting ID.' });
+  }
+  try {
+    const body = req.body || {};
+    const rawList = Array.isArray(body.chunks)
+      ? body.chunks
+      : body.seq !== undefined && body.audioBase64
+        ? [body]
+        : [];
+
+    if (rawList.length === 0) {
+      return res.status(400).json({ error: 'At least one audio chunk is required.' });
+    }
+    if (rawList.length > 25) {
+      return res.status(400).json({ error: 'Too many chunks in a single batch (max 25).' });
+    }
+
+    const owned = await Meeting.findOne({ _id: req.params.id, ownerId: req.user.id })
+      .select('audioPersistence')
+      .lean();
+    if (!owned) {
+      return res.status(404).json({ error: 'Meeting not found.' });
+    }
+
+    const batchChunks = rawList.map((item) => ({
+      seq: item?.seq,
+      buffer: Buffer.from(String(item?.audioBase64 || ''), 'base64'),
+      mimeType: item?.mimeType || 'audio/webm',
+      clientSentAt: item?.clientSentAt ?? null,
+    }));
+
+    const { persistedSeqs, deduplicatedSeqs, lastUploadAt } = await persistAudioChunkBatch({
+      meetingId: req.params.id,
+      ownerId: req.user.id,
+      chunks: batchChunks,
+    });
+
+    const updated = await Meeting.findOne({ _id: req.params.id, ownerId: req.user.id })
+      .select('audioPersistence')
+      .lean();
+
+    return res.json({
+      ok: true,
+      persistedSeqs,
+      deduplicatedSeqs,
+      lastChunkSeq: updated?.audioPersistence?.lastChunkSeq || 0,
+      uploadedChunksCount: updated?.audioPersistence?.uploadedChunksCount || 0,
+      lastUploadAt: lastUploadAt || owned.audioPersistence?.lastUploadAt || null,
+    });
+  } catch (err) {
+    console.error('[Meetings] Audio chunk upload error:', err.message);
+    return res.status(err.status || 400).json({ error: err.message || 'Audio chunk upload failed.' });
+  }
+});
+
+// Persist interruption/reload gap boundary accurately on the Meeting record
+router.post('/:id/gaps', async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) {
+    return res.status(400).json({ error: 'Invalid meeting ID.' });
+  }
+  try {
+    const body = req.body || {};
+    const gap = await recordInterruptionGap({
+      meetingId: req.params.id,
+      ownerId: req.user.id,
+      reason: body.reason || 'browser_reload',
+      startedAt: body.startedAt,
+      endedAt: body.endedAt || null,
+      durationMs: body.durationMs ?? null,
+      seqBefore: body.seqBefore ?? 0,
+      seqAfter: body.seqAfter ?? null,
+    });
+    return res.json({ ok: true, gap });
+  } catch (err) {
+    console.error('[Meetings] Gap persistence error:', err.message);
+    return res.status(err.status || 400).json({ error: err.message || 'Failed to record interruption gap.' });
+  }
+});
+
+// Explicitly stop & finalize recording (saves transcript, chunks, duration — NO AI generation)
+router.post('/:id/finalize', async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) {
+    return res.status(400).json({ error: 'Invalid meeting ID.' });
+  }
+  try {
+    const body = req.body || {};
+    const meeting = await finalizeRecordedMeeting({
+      meetingId: req.params.id,
+      ownerId: req.user.id,
+      title: body.title || null,
+      outputLanguage: body.outputLanguage || null,
+      template: body.template || null,
+      durationSeconds: body.durationSeconds || 0,
+      recoveredTranscript: Array.isArray(body.recoveredTranscript) ? body.recoveredTranscript : [],
+      latencyMetrics: body.latencyMetrics || null,
+      pendingGaps: Array.isArray(body.pendingGaps) ? body.pendingGaps : [],
+    });
+    return res.json({ meeting });
+  } catch (err) {
+    console.error('[Meetings] Finalize error:', err.message);
+    return res.status(err.status || 500).json({ error: err.message || 'Failed to finalize meeting.' });
+  }
+});
+
+async function handleGenerateNotesRequest(req, res) {
   if (!mongoose.isValidObjectId(req.params.id)) {
     return res.status(400).json({ error: 'Invalid meeting ID.' });
   }
@@ -686,6 +816,16 @@ router.post('/:id/regenerate', async (req, res) => {
     const meeting = await Meeting.findOne({ _id: req.params.id, ownerId: req.user.id });
     if (!meeting) {
       return res.status(404).json({ error: 'Meeting not found.' });
+    }
+
+    const snapshot = Array.isArray(req.body?.transcriptSnapshot) ? req.body.transcriptSnapshot : [];
+    const effectiveTranscript =
+      snapshot.length > 0
+        ? mergeTranscriptSegments(meeting.transcript || [], snapshot)
+        : meeting.transcript || [];
+
+    if (snapshot.length > 0) {
+      meeting.transcript = effectiveTranscript;
     }
 
     const requestedOutputLanguage = req.body?.outputLanguage
@@ -699,7 +839,7 @@ router.post('/:id/regenerate', async (req, res) => {
       .filter((h) => h.isManual)
       .map((h) => (typeof h.toObject === 'function' ? h.toObject() : h));
 
-    const generated = await generateMeetingNotes(meeting.transcript || [], meeting.title, {
+    const generated = await generateMeetingNotes(effectiveTranscript, meeting.title, {
       transcriptLanguage: meeting.transcriptLanguage || 'auto',
       outputLanguage: requestedOutputLanguage,
       template: requestedTemplate,
@@ -711,29 +851,95 @@ router.post('/:id/regenerate', async (req, res) => {
       ...generated,
       highlights: [...manualHighlights, ...(generated.highlights || [])],
     };
-    meeting.status = 'completed';
-    meeting.errorMessage = generated.providerUsed === 'unconfigured'
-      ? 'AI provider API key is not configured on the server.'
-      : '';
+    const isLiveSnapshot = meeting.status === 'recording' || meeting.status === 'paused';
+    if (!isLiveSnapshot) {
+      meeting.status = 'completed';
+    }
+    meeting.errorMessage =
+      generated.providerUsed === 'unconfigured'
+        ? 'AI provider API key is not configured on the server.'
+        : '';
     await meeting.save();
 
-    return res.json({ meeting });
+    return res.json({ meeting, isLiveSnapshot });
   } catch (err) {
-    const safeError = sanitizeProviderText(err?.message || 'AI regeneration failed.');
-    console.error('[Meetings] Regenerate error:', safeError);
+    const safeError = sanitizeProviderText(err?.message || 'AI notes generation failed.');
+    console.error('[Meetings] Notes generation error:', safeError);
 
-    // Record failure details cleanly without overwriting existing transcript or notes
     if (req.params.id && req.user?.id) {
       await Meeting.updateOne(
         { _id: req.params.id, ownerId: req.user.id },
-        { $set: { errorMessage: `AI regeneration failed: ${safeError}` } }
+        { $set: { errorMessage: `AI note generation failed: ${safeError}` } }
       ).catch(() => {});
     }
 
     return res.status(500).json({
-      error: `AI regeneration failed: ${safeError}`,
+      error: `AI note generation failed: ${safeError}`,
       providerDiagnostics: err?.providerDiagnostics || null,
       preservedOriginalNotes: true,
+    });
+  }
+}
+
+// Generate or regenerate structured AI Meeting Notes (works live mid-recording or after completion)
+router.post('/:id/notes/generate', handleGenerateNotesRequest);
+router.post('/:id/regenerate', handleGenerateNotesRequest);
+
+// Independently generate ONLY the concise AI Summary without altering structured notes or stopping recording
+router.post('/:id/summary/generate', async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) {
+    return res.status(400).json({ error: 'Invalid meeting ID.' });
+  }
+  try {
+    const meeting = await Meeting.findOne({ _id: req.params.id, ownerId: req.user.id });
+    if (!meeting) {
+      return res.status(404).json({ error: 'Meeting not found.' });
+    }
+
+    const snapshot = Array.isArray(req.body?.transcriptSnapshot) ? req.body.transcriptSnapshot : [];
+    const effectiveTranscript =
+      snapshot.length > 0
+        ? mergeTranscriptSegments(meeting.transcript || [], snapshot)
+        : meeting.transcript || [];
+
+    if (snapshot.length > 0) {
+      meeting.transcript = effectiveTranscript;
+    }
+
+    const requestedOutputLanguage = req.body?.outputLanguage
+      ? normalizeOutputLanguage(req.body.outputLanguage)
+      : meeting.outputLanguage || 'same';
+
+    const result = await generateMeetingSummary(effectiveTranscript, meeting.title, {
+      transcriptLanguage: meeting.transcriptLanguage || 'auto',
+      outputLanguage: requestedOutputLanguage,
+    });
+
+    if (!meeting.notes) {
+      meeting.notes = {};
+    }
+    meeting.notes.summary = result.summary;
+    meeting.notes.generatedAt = result.generatedAt;
+    meeting.notes.providerUsed = result.providerUsed;
+    meeting.notes.outputLanguage = result.outputLanguage;
+    meeting.outputLanguage = requestedOutputLanguage;
+
+    const isLiveSnapshot = meeting.status === 'recording' || meeting.status === 'paused';
+    await meeting.save();
+
+    return res.json({
+      meeting,
+      summary: result.summary,
+      providerUsed: result.providerUsed,
+      generatedAt: result.generatedAt,
+      isLiveSnapshot,
+    });
+  } catch (err) {
+    const safeError = sanitizeProviderText(err?.message || 'AI summary generation failed.');
+    console.error('[Meetings] Summary generation error:', safeError);
+    return res.status(err.status || 500).json({
+      error: `AI summary generation failed: ${safeError}`,
+      providerDiagnostics: err?.providerDiagnostics || null,
     });
   }
 });

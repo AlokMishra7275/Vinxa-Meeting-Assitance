@@ -74,6 +74,7 @@ export class VinxaAudioEngine {
     this.isActive = false;
     this.chunkCount = 0;
     this.recorderEpoch = 0;
+    this.recorderInstanceId = null;
     this.chunkReadQueue = Promise.resolve();
   }
 
@@ -266,6 +267,7 @@ export class VinxaAudioEngine {
 
     this.recorderEpoch += 1;
     const epoch = this.recorderEpoch;
+    this.recorderInstanceId = `mr-${Date.now()}-${Math.random().toString(36).slice(2, 7)}-${epoch}`;
     this.chunkCount = 0;
     this.chunkReadQueue = Promise.resolve();
 

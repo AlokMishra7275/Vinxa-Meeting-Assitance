@@ -9,33 +9,14 @@ import {
 } from '../config/languages.js';
 import { normalizeMeetingTemplate } from '../config/templates.js';
 import { DeepgramStreamSession } from '../services/sttService.js';
-import { generateMeetingNotes, sanitizeProviderText } from '../services/aiService.js';
+import {
+  MAX_AUDIO_CHUNK_BYTES,
+  finalizeRecordedMeeting,
+  mergeTranscriptSegments,
+  persistAudioChunk,
+} from '../services/recordingPersistenceService.js';
 
-const MAX_AUDIO_CHUNK_BYTES = 1024 * 1024; // 1 MB per chunk
-
-export function mergeTranscriptSegments(existing = [], incoming = []) {
-  const byId = new Map();
-  for (const seg of existing) {
-    if (seg?.segmentId && seg?.text) {
-      byId.set(seg.segmentId, seg);
-    }
-  }
-  for (const seg of incoming) {
-    if (seg?.segmentId && seg?.text) {
-      byId.set(seg.segmentId, {
-        segmentId: seg.segmentId,
-        speaker: seg.speaker || 'Speaker 1',
-        text: seg.text,
-        startSeconds: Number(seg.startSeconds) || 0,
-        endSeconds: Number(seg.endSeconds) || 0,
-        timestampLabel: seg.timestampLabel || '00:00:00',
-        confidence: typeof seg.confidence === 'number' ? seg.confidence : null,
-        language: typeof seg.language === 'string' && seg.language.trim() ? seg.language.trim() : null,
-      });
-    }
-  }
-  return Array.from(byId.values()).sort((a, b) => a.startSeconds - b.startSeconds);
-}
+export { mergeTranscriptSegments };
 
 export function registerRecordingSocket(io) {
   const activeSessions = new Map();
@@ -247,11 +228,12 @@ export function registerRecordingSocket(io) {
         if (!socket.connected) {
           await Meeting.updateOne(
             { _id: meeting._id, ownerId: socket.user.id, status: 'recording' },
-            { $set: { status: 'paused' } }
+            { $set: { connectionLostAt: new Date() } }
           ).catch(() => {});
           return;
         }
 
+        const persistedChunkSeq = meeting.audioPersistence?.lastChunkSeq || 0;
         const existingSegments = meeting.transcript || [];
         const sessionState = {
           meetingId: String(meeting._id),
@@ -266,7 +248,7 @@ export function registerRecordingSocket(io) {
           segments: [...existingSegments],
           seenSegmentIds: new Set(existingSegments.map((s) => s.segmentId)),
           stt: null,
-          chunkCount: 0,
+          chunkCount: persistedChunkSeq,
           lastChunkClientSentAt: null,
           lastChunkServerReceivedAt: null,
           serverToSttSamples: [],
@@ -284,7 +266,7 @@ export function registerRecordingSocket(io) {
           cleanupSession(socket.id);
           await Meeting.updateOne(
             { _id: sessionState.meetingId, ownerId: sessionState.userId, status: 'recording' },
-            { $set: { status: 'paused' } }
+            { $set: { connectionLostAt: new Date() } }
           ).catch(() => {});
           return;
         }
@@ -293,6 +275,7 @@ export function registerRecordingSocket(io) {
         const response = {
           ok: true,
           meetingId: sessionState.meetingId,
+          lastChunkSeq: persistedChunkSeq,
           transcriptLanguage: sessionState.transcriptLanguage,
           recordingLanguageMode: sessionState.recordingLanguageMode,
           outputLanguage: sessionState.outputLanguage,
@@ -366,13 +349,10 @@ export function registerRecordingSocket(io) {
       }
     );
 
-    socket.on('audio-chunk', (chunk) => {
+    socket.on('audio-chunk', async (chunk, ack) => {
       const session = activeSessions.get(socket.id);
-      if (!session || session.isStopping) return;
-      if (!session.stt) {
-        if (session.chunkCount === 0) {
-          console.warn(`[Audio] Chunk arrived without active STT session (meeting: ${session.meetingId})`);
-        }
+      if (!session || session.isStopping) {
+        ack?.({ ok: false, error: 'No active recording session.' });
         return;
       }
 
@@ -391,16 +371,25 @@ export function registerRecordingSocket(io) {
         buffer = Buffer.from(rawPayload.buffer, rawPayload.byteOffset, rawPayload.byteLength);
       } else {
         console.warn(`[Audio] Rejected non-binary chunk (type: ${typeof rawPayload})`);
+        ack?.({ ok: false, error: 'Non-binary chunk rejected.' });
         return;
       }
 
       if (buffer.length === 0 || buffer.length > MAX_AUDIO_CHUNK_BYTES) {
         console.warn(`[Audio] Rejected invalid chunk size: ${buffer.length} bytes`);
+        ack?.({ ok: false, error: 'Invalid chunk size.' });
         return;
       }
 
-      session.chunkCount += 1;
-      if (session.chunkCount === 1) {
+      const nextFallbackSeq = session.chunkCount + 1;
+      const chunkSeq =
+        chunk && typeof chunk === 'object' && Number.isInteger(Number(chunk.seq)) && Number(chunk.seq) >= 1
+          ? Number(chunk.seq)
+          : nextFallbackSeq;
+      const skipStt = Boolean(chunk && typeof chunk === 'object' && chunk.skipStt);
+
+      session.chunkCount = Math.max(session.chunkCount, chunkSeq);
+      if (chunkSeq === 1) {
         const magic = buffer.subarray(0, 4).toString('hex');
         const containerHint =
           magic === '1a45dfa3'
@@ -411,10 +400,33 @@ export function registerRecordingSocket(io) {
         console.log(
           `[Audio] Audio chunk received (#1, ${buffer.length} bytes, container: ${containerHint})`
         );
-      } else if (session.chunkCount % 20 === 0) {
-        console.log(`[Audio] Audio chunk received (#${session.chunkCount}, ${buffer.length} bytes)`);
+      } else if (chunkSeq % 20 === 0) {
+        console.log(`[Audio] Audio chunk received (#${chunkSeq}, ${buffer.length} bytes)`);
       }
-      session.stt.sendAudio(buffer);
+
+      if (!skipStt && session.stt) {
+        session.stt.sendAudio(buffer);
+      }
+
+      if (isDatabaseConnected()) {
+        try {
+          const saved = await persistAudioChunk({
+            meetingId: session.meetingId,
+            ownerId: session.userId,
+            seq: chunkSeq,
+            buffer,
+            mimeType: (chunk && chunk.mimeType) || session.mimeType || 'audio/webm',
+            clientSentAt: session.lastChunkClientSentAt,
+            skipOwnershipLookup: true,
+          });
+          ack?.(saved);
+        } catch (err) {
+          console.error('[Audio] Chunk persistence error:', err.message);
+          ack?.({ ok: false, seq: chunkSeq, error: 'Failed to persist audio chunk.' });
+        }
+      } else {
+        ack?.({ ok: false, seq: chunkSeq, error: 'Database unavailable.' });
+      }
     });
 
     socket.on('add-highlight', async (payload = {}, ack) => {
@@ -572,7 +584,7 @@ export function registerRecordingSocket(io) {
       }
 
       try {
-        console.log(`[Recording] Recording stopped (meeting: ${targetMeetingId})`);
+        console.log(`[Recording] Recording stopped explicitly (meeting: ${targetMeetingId})`);
 
         if (session?.stt) {
           await session.stt.finishAndClose(4000);
@@ -591,137 +603,34 @@ export function registerRecordingSocket(io) {
           return;
         }
 
-        const meeting = await Meeting.findOne({
-          _id: targetMeetingId,
+        // Stop Recording strictly finalizes audio/transcript and marks completed — NO AI calls!
+        const meeting = await finalizeRecordedMeeting({
+          meetingId: targetMeetingId,
           ownerId: socket.user.id,
+          title: payload.title,
+          outputLanguage: payload.outputLanguage,
+          template: payload.template,
+          durationSeconds: payload.durationSeconds,
+          recoveredTranscript: payload.recoveredTranscript,
+          latencyMetrics: payload.latencyMetrics,
+          sessionDetectedLangs,
+          serverSttSamples,
+          pendingGaps: Array.isArray(payload.pendingGaps) ? payload.pendingGaps : [],
         });
-
-        if (!meeting) {
-          ack?.({ ok: false, error: 'Meeting not found.' });
-          return;
-        }
-
-        const recovered = Array.isArray(payload.recoveredTranscript)
-          ? payload.recoveredTranscript
-          : [];
-        const mergedTranscript = mergeTranscriptSegments(meeting.transcript, recovered);
-
-        const combinedDetectedLangs = Array.from(
-          new Set([
-            ...(meeting.detectedLanguages || []),
-            ...sessionDetectedLangs,
-            ...mergedTranscript.map((s) => s.language).filter(Boolean),
-          ])
-        );
-
-        meeting.title =
-          payload.title && String(payload.title).trim()
-            ? String(payload.title).trim().slice(0, 200)
-            : meeting.title;
-        if (payload.outputLanguage) {
-          meeting.outputLanguage = normalizeOutputLanguage(payload.outputLanguage);
-        }
-        if (payload.template) {
-          meeting.template = normalizeMeetingTemplate(payload.template);
-        }
-        meeting.transcript = mergedTranscript;
-        meeting.detectedLanguages = combinedDetectedLangs;
-        if (payload.latencyMetrics && typeof payload.latencyMetrics === 'object') {
-          const avgServerToStt =
-            serverSttSamples.length > 0
-              ? Math.round(
-                  serverSttSamples.reduce((sum, v) => sum + v, 0) / serverSttSamples.length
-                )
-              : null;
-          meeting.latencyMetrics = {
-            sampleCount: Number(payload.latencyMetrics.sampleCount) || 0,
-            avgEndToEndMs:
-              typeof payload.latencyMetrics.avgEndToEndMs === 'number'
-                ? Math.round(payload.latencyMetrics.avgEndToEndMs)
-                : null,
-            minEndToEndMs:
-              typeof payload.latencyMetrics.minEndToEndMs === 'number'
-                ? Math.round(payload.latencyMetrics.minEndToEndMs)
-                : null,
-            maxEndToEndMs:
-              typeof payload.latencyMetrics.maxEndToEndMs === 'number'
-                ? Math.round(payload.latencyMetrics.maxEndToEndMs)
-                : null,
-            lastMeasuredMs:
-              typeof payload.latencyMetrics.lastMeasuredMs === 'number'
-                ? Math.round(payload.latencyMetrics.lastMeasuredMs)
-                : null,
-            avgServerToSttMs: avgServerToStt,
-          };
-        }
-        meeting.durationSeconds = Math.max(
-          meeting.durationSeconds || 0,
-          Math.round(Number(payload.durationSeconds) || 0)
-        );
-        meeting.speakerCount = new Set(mergedTranscript.map((s) => s.speaker)).size;
-        meeting.endedAt = new Date();
-        meeting.status = 'processing';
-        await meeting.save();
 
         ack?.({
           ok: true,
           meetingId: String(meeting._id),
-          status: 'processing',
+          status: 'completed',
           chunksReceived,
           forwardedChunks,
         });
-        socket.emit('session-processing', { meetingId: String(meeting._id) });
 
-        const manualHighlights = (meeting.notes?.highlights || [])
-          .filter((h) => h.isManual)
-          .map((h) => (typeof h.toObject === 'function' ? h.toObject() : h));
-
-        try {
-          const generatedNotes = await generateMeetingNotes(mergedTranscript, meeting.title, {
-            transcriptLanguage: meeting.transcriptLanguage || 'auto',
-            outputLanguage: meeting.outputLanguage || 'same',
-            template: meeting.template || 'general',
-          });
-          meeting.notes = {
-            ...generatedNotes,
-            highlights: [...manualHighlights, ...(generatedNotes.highlights || [])],
-          };
-          meeting.status = 'completed';
-          meeting.errorMessage = '';
-          await meeting.save();
-
-          console.log(`[Meeting] Processing completed (meeting: ${meeting._id})`);
-          socket.emit('session-completed', {
-            meetingId: String(meeting._id),
-            meeting: meeting.toObject(),
-          });
-        } catch (aiErr) {
-          const safeMsg = sanitizeProviderText(aiErr?.message || 'AI processing error');
-          console.error('[AI] Note generation error:', safeMsg);
-          meeting.status = 'completed';
-          meeting.errorMessage = `AI note generation failed: ${safeMsg}`;
-          meeting.notes = {
-            summary:
-              'Transcript saved, but AI summary generation encountered an error. You can retry from the meeting notes page.',
-            keyPoints: [],
-            decisions: [],
-            actionItems: [],
-            deadlines: [],
-            questions: [],
-            followUpTopics: [],
-            participants: [...new Set(mergedTranscript.map((s) => s.speaker))],
-            highlights: manualHighlights,
-            generatedAt: new Date(),
-            providerUsed: 'error',
-          };
-          await meeting.save();
-
-          console.log(`[Meeting] Processing completed with fallback (meeting: ${meeting._id})`);
-          socket.emit('session-completed', {
-            meetingId: String(meeting._id),
-            meeting: meeting.toObject(),
-          });
-        }
+        console.log(`[Meeting] Recording finalized cleanly without AI generation (meeting: ${meeting._id})`);
+        socket.emit('session-completed', {
+          meetingId: String(meeting._id),
+          meeting: meeting.toObject(),
+        });
       } catch (err) {
         console.error('[Socket] stop-session error:', err.message);
         ack?.({ ok: false, error: err.message });
@@ -733,13 +642,14 @@ export function registerRecordingSocket(io) {
       console.log(`[Socket] Disconnected (user: ${socket.user.id}, socket: ${socket.id}, reason: ${reason})`);
       const session = cleanupSession(socket.id);
       if (session && isDatabaseConnected()) {
+        // Never finalize or pause a meeting merely because the socket disconnected or page refreshed
         try {
           await Meeting.updateOne(
             { _id: session.meetingId, ownerId: session.userId, status: 'recording' },
-            { $set: { status: 'paused' } }
+            { $set: { connectionLostAt: new Date() } }
           );
         } catch {
-          // Ignore cleanup errors on disconnect
+          // Ignore connection timestamp update errors on disconnect
         }
       }
     });

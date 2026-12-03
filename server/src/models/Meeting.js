@@ -194,6 +194,41 @@ const meetingSchema = new mongoose.Schema(
       lastMeasuredMs: { type: Number, default: null },
       avgServerToSttMs: { type: Number, default: null },
     },
+    audioPersistence: {
+      lastChunkSeq: { type: Number, default: 0, min: 0 },
+      lastUploadAt: { type: Date, default: null },
+      uploadedChunksCount: { type: Number, default: 0, min: 0 },
+      totalBytes: { type: Number, default: 0, min: 0 },
+      mimeType: { type: String, default: '' },
+    },
+    lastHeartbeatAt: {
+      type: Date,
+      default: null,
+    },
+    lastCaptureAt: {
+      type: Date,
+      default: null,
+    },
+    connectionLostAt: {
+      type: Date,
+      default: null,
+    },
+    interruptionGaps: {
+      type: [
+        new mongoose.Schema(
+          {
+            reason: { type: String, default: 'interruption', maxlength: 120 },
+            startedAt: { type: Date, required: true },
+            endedAt: { type: Date, default: null },
+            durationMs: { type: Number, default: 0, min: 0 },
+            seqBefore: { type: Number, default: 0, min: 0 },
+            seqAfter: { type: Number, default: null },
+          },
+          { _id: false }
+        ),
+      ],
+      default: [],
+    },
     notes: {
       summary: { type: String, default: '' },
       keyPoints: { type: [String], default: [] },

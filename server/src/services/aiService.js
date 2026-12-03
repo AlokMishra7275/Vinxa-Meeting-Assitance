@@ -711,6 +711,63 @@ export async function generateMeetingNotes(
   }
 }
 
+/**
+ * Generates an independent concise AI Summary from a transcript snapshot without
+ * altering structured meeting notes (decisions, action items, key points, highlights).
+ */
+export async function generateMeetingSummary(
+  transcriptSegments = [],
+  meetingTitle = 'Untitled Meeting',
+  { transcriptLanguage = 'en', outputLanguage = 'same' } = {}
+) {
+  const cleanSegments = deduplicateTranscriptSegments(transcriptSegments);
+  const { targetCode, instruction } = resolveAiOutputInstruction(outputLanguage, transcriptLanguage);
+
+  if (cleanSegments.length === 0) {
+    return {
+      summary: 'No speech transcript has been captured yet to summarize.',
+      generatedAt: new Date(),
+      providerUsed: 'none',
+      outputLanguage: targetCode,
+    };
+  }
+
+  const formattedTranscript = buildFormattedTranscript(cleanSegments);
+  const prompt = `You are Vinxa AI, an enterprise meeting summarization assistant.
+Write a clear, concise, factual executive summary (2-5 sentences) of the meeting transcript below.
+
+STRICT RULES:
+1. Rely ONLY on what is explicitly stated in the transcript. NEVER invent names, metrics, decisions, or deadlines.
+2. Write the summary in ${instruction}.
+3. Return ONLY valid JSON matching: { "summary": "Your factual summary here." }
+
+Meeting Title: ${meetingTitle || 'Untitled Meeting'}
+Transcript:
+${formattedTranscript}`;
+
+  try {
+    const { text, providerUsed } = await callConfiguredModel(prompt);
+    const parsed = parseJsonResponse(text);
+    const summaryText =
+      typeof parsed?.summary === 'string' && parsed.summary.trim()
+        ? parsed.summary.trim()
+        : String(text || '').trim() || 'No summary could be generated.';
+    return {
+      summary: summaryText,
+      generatedAt: new Date(),
+      providerUsed: providerUsed || 'gemini',
+      outputLanguage: targetCode,
+    };
+  } catch (err) {
+    if (err.message === 'NO_AI_PROVIDER_CONFIGURED') {
+      const error = new Error('AI provider API key is not configured on the server.');
+      error.status = 503;
+      throw error;
+    }
+    throw err;
+  }
+}
+
 const SEARCH_STOP_WORDS = new Set([
   'what',
   'when',

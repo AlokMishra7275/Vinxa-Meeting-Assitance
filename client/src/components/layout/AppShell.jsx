@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { Suspense, useState } from 'react';
 import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import {
   LayoutDashboard,
@@ -295,7 +295,16 @@ function AppShellLayout() {
               </div>
             </div>
           )}
-          <Outlet />
+          <Suspense
+            fallback={
+              <div className="min-h-[60vh] flex flex-col items-center justify-center gap-3 text-slate-400">
+                <Loader2 className="w-6 h-6 text-indigo-400 animate-spin" />
+                <span className="text-xs font-medium tracking-wide">Loading view...</span>
+              </div>
+            }
+          >
+            <Outlet />
+          </Suspense>
         </main>
       </div>
     </div>

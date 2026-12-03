@@ -55,6 +55,10 @@ export function MeetingNotesPage() {
   const [draft, setDraft] = useState(null);
   const [saving, setSaving] = useState(false);
   const [regenerating, setRegenerating] = useState(false);
+  const [notesSuccess, setNotesSuccess] = useState('');
+  const [summarizing, setSummarizing] = useState(false);
+  const [summaryError, setSummaryError] = useState('');
+  const [summarySuccess, setSummarySuccess] = useState('');
   const [selectedOutputLanguage, setSelectedOutputLanguage] = useState('same');
   const [selectedTemplate, setSelectedTemplate] = useState('general');
   const [copied, setCopied] = useState(false);
@@ -355,12 +359,14 @@ export function MeetingNotesPage() {
   };
 
   const handleRegenerate = async (overrideLanguage) => {
+    if (regenerating) return;
     const targetLang =
       typeof overrideLanguage === 'string' ? overrideLanguage : selectedOutputLanguage;
     setRegenerating(true);
     setError('');
+    setNotesSuccess('');
     try {
-      const { data } = await api.post(`/meetings/${id}/regenerate`, {
+      const { data } = await api.post(`/meetings/${id}/notes/generate`, {
         outputLanguage: targetLang,
         template: selectedTemplate,
       });
@@ -368,10 +374,31 @@ export function MeetingNotesPage() {
       if (data.meeting?.outputLanguage) {
         setSelectedOutputLanguage(data.meeting.outputLanguage);
       }
+      setNotesSuccess('Meeting notes generated successfully.');
     } catch (err) {
       setError(err.response?.data?.error || t('notes.regenerateFailed'));
     } finally {
       setRegenerating(false);
+    }
+  };
+
+  const handleGenerateSummaryOnly = async () => {
+    if (summarizing) return;
+    setSummarizing(true);
+    setSummaryError('');
+    setSummarySuccess('');
+    try {
+      const { data } = await api.post(`/meetings/${id}/summary/generate`, {
+        outputLanguage: selectedOutputLanguage,
+      });
+      if (data?.meeting) {
+        setMeeting(data.meeting);
+      }
+      setSummarySuccess('AI Summary generated independently.');
+    } catch (err) {
+      setSummaryError(err.response?.data?.error || 'Failed to generate AI Summary.');
+    } finally {
+      setSummarizing(false);
     }
   };
 
@@ -758,14 +785,53 @@ export function MeetingNotesPage() {
         </div>
       )}
 
+      {notesSuccess && !regenerating && (
+        <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-200 flex items-center gap-2">
+          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+          <span>{notesSuccess}</span>
+        </div>
+      )}
+
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         {/* Left 2 Columns: Structured Notes */}
         <div className="lg:col-span-2 space-y-5">
-          {/* 1. Meeting Summary */}
+          {/* 1. Meeting Summary (independent AI Summary controls) */}
           <section className="p-5 rounded-2xl bg-[#0e1422] border border-white/[0.08] space-y-2.5">
-            <h2 className="text-sm font-semibold text-white uppercase tracking-wider">
-              {t('notes.sectionSummary')}
-            </h2>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold text-white uppercase tracking-wider">
+                {t('notes.sectionSummary')}
+              </h2>
+              {!isEditing && (
+                <button
+                  type="button"
+                  disabled={summarizing}
+                  onClick={handleGenerateSummaryOnly}
+                  data-testid="notes-page-summary-btn"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/30 text-indigo-200 text-xs font-medium cursor-pointer disabled:opacity-60"
+                >
+                  {summarizing ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-3.5 h-3.5" />
+                  )}
+                  {summarizing
+                    ? 'Summarizing...'
+                    : notes.summary
+                      ? 'Regenerate AI Summary'
+                      : 'Generate AI Summary'}
+                </button>
+              )}
+            </div>
+            {summaryError && (
+              <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/25 text-xs text-rose-200">
+                {summaryError}
+              </div>
+            )}
+            {summarySuccess && !summarizing && (
+              <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-200">
+                {summarySuccess}
+              </div>
+            )}
             {isEditing ? (
               <textarea
                 rows={4}

@@ -1,10 +1,11 @@
-import { createContext, useContext, useEffect, useRef, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from './AuthContext.jsx';
 import { useI18n } from './I18nContext.jsx';
 import { api } from '../services/api.js';
 import { createRecordingSocket } from '../services/socket.js';
 import { VinxaAudioEngine, checkBrowserSupport } from '../services/audioEngine.js';
+import { audioBackupDb } from '../services/audioBackupDb.js';
 import { recoveryStore } from '../services/recoveryStore.js';
 import {
   RECORDING_STATES,
@@ -22,6 +23,55 @@ const INITIAL_LATENCY = {
   sampleCount: 0,
   serverToSttMs: null,
 };
+
+const INITIAL_SYNC_STATS = {
+  lastChunkSeq: 0,
+  lastUploadAt: null,
+  pendingChunks: 0,
+  uploading: false,
+  isOnline: typeof navigator !== 'undefined' ? navigator.onLine !== false : true,
+};
+
+const INITIAL_NOTES_STATE = {
+  loading: false,
+  error: '',
+  success: '',
+  data: null,
+  isLiveSnapshot: false,
+  snapshotAtSeconds: null,
+};
+
+const INITIAL_SUMMARY_STATE = {
+  loading: false,
+  error: '',
+  success: '',
+  text: '',
+  generatedAt: null,
+  providerUsed: null,
+  isLiveSnapshot: false,
+  snapshotAtSeconds: null,
+};
+
+function arrayBufferToBase64(arrayBuffer) {
+  const bytes = new Uint8Array(arrayBuffer);
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+function mergeClientSegments(existing = [], incoming = []) {
+  const byId = new Map();
+  for (const seg of existing) {
+    if (seg?.segmentId && seg?.text) byId.set(seg.segmentId, seg);
+  }
+  for (const seg of incoming) {
+    if (seg?.segmentId && seg?.text) byId.set(seg.segmentId, seg);
+  }
+  return Array.from(byId.values()).sort((a, b) => (a.startSeconds || 0) - (b.startSeconds || 0));
+}
 
 export function RecordingProvider({ children }) {
   const { user } = useAuth();
@@ -49,6 +99,7 @@ export function RecordingProvider({ children }) {
     mimeType: '',
   });
   const [latencyStats, setLatencyStats] = useState(INITIAL_LATENCY);
+  const [syncStats, setSyncStats] = useState(INITIAL_SYNC_STATS);
   const [highlightsSaved, setHighlightsSaved] = useState([]);
   const [segments, setSegments] = useState([]);
   const [interimSegment, setInterimSegment] = useState(null);
@@ -56,7 +107,14 @@ export function RecordingProvider({ children }) {
   const [errorRecoverable, setErrorRecoverable] = useState(false);
   const [audioWarning, setAudioWarning] = useState('');
   const [audioEngine, setAudioEngine] = useState(null);
-  const [recoveryCandidate, setRecoveryCandidate] = useState(() => recoveryStore.load());
+  const [restoredSessionNotice, setRestoredSessionNotice] = useState('');
+  const [needsAudioReattach, setNeedsAudioReattach] = useState(false);
+
+  // Independent AI generation states (never stop or interrupt recording)
+  const [notesState, setNotesState] = useState(INITIAL_NOTES_STATE);
+  const [summaryState, setSummaryState] = useState(INITIAL_SUMMARY_STATE);
+  const [activeMeetingId, setActiveMeetingId] = useState(null);
+  const [interruptionGaps, setInterruptionGaps] = useState([]);
 
   const audioEngineRef = useRef(null);
   const socketRef = useRef(null);
@@ -65,15 +123,32 @@ export function RecordingProvider({ children }) {
   const isStartingRef = useRef(false);
   const silentMsRef = useRef(0);
   const segmentsRef = useRef([]);
+  const highlightsRef = useRef([]);
   const elapsedRef = useRef(0);
+  const accumulatedMsRef = useRef(0);
+  const activeStartWallMsRef = useRef(null);
+  const lastCaptureAtRef = useRef(null);
+  const pendingGapRef = useRef(null);
+  const interruptionGapsRef = useRef([]);
+  const sessionJoinedOnSocketRef = useRef(false);
+  const needsAudioReattachRef = useRef(false);
   const statusRef = useRef(RECORDING_STATES.IDLE);
   const seenIdsRef = useRef(new Set());
   const isInitialConnectRef = useRef(true);
-  const emittedChunkCountRef = useRef(0);
+  const chunkSeqRef = useRef(0);
+  const lastUploadedSeqRef = useRef(0);
+  const flushPromiseRef = useRef(null);
   const sttRestartCountRef = useRef(0);
   const isRestartingSttRef = useRef(false);
   const latencySamplesRef = useRef([]);
   const hasCustomTranscriptLangRef = useRef(false);
+  const recoveryCheckedForUserRef = useRef(null);
+  const notesInFlightRef = useRef(false);
+  const summaryInFlightRef = useRef(false);
+  const stopRecordingRef = useRef(null);
+  const isOnlineRef = useRef(
+    typeof navigator !== 'undefined' ? navigator.onLine !== false : true
+  );
 
   // Refs for latest metadata so socket reconnect and stop handlers never read stale closures
   const titleRef = useRef(title);
@@ -81,6 +156,7 @@ export function RecordingProvider({ children }) {
   const transcriptLanguageRef = useRef(transcriptLanguage);
   const outputLanguageRef = useRef(outputLanguage);
   const templateRef = useRef(template);
+  const detectedLanguagesRef = useRef(detectedLanguages);
 
   const setTitle = (val) => {
     titleRef.current = val;
@@ -107,6 +183,7 @@ export function RecordingProvider({ children }) {
       setTranscriptLanguageState(nextPref);
     }
   }, [user?.preferences?.defaultTranscriptLanguage]);
+
   const setOutputLanguage = (val) => {
     outputLanguageRef.current = val;
     setOutputLanguageState(val);
@@ -121,46 +198,255 @@ export function RecordingProvider({ children }) {
     setStatus(nextState);
   };
 
-  // Persist crash-recovery snapshot locally while recording/paused
+  const setNeedsAudioReattachSynced = (nextVal) => {
+    const clean = Boolean(nextVal);
+    needsAudioReattachRef.current = clean;
+    setNeedsAudioReattach(clean);
+  };
+
+  const publishDebugSnapshot = useCallback((extra = {}) => {
+    if (typeof window === 'undefined') return;
+    window.__vinxaRecordingDebug = {
+      meetingId: meetingIdRef.current,
+      status: statusRef.current,
+      elapsedSeconds: elapsedRef.current,
+      recorderInstanceId: audioEngineRef.current?.recorderInstanceId || null,
+      mediaRecorderState: audioEngineRef.current?.mediaRecorder?.state || 'none',
+      chunkSeq: chunkSeqRef.current,
+      lastUploadedSeq: lastUploadedSeqRef.current,
+      needsAudioReattach: needsAudioReattachRef.current,
+      interruptionGaps: [...interruptionGapsRef.current],
+      pendingGap: pendingGapRef.current ? { ...pendingGapRef.current } : null,
+      lastCaptureAt: lastCaptureAtRef.current,
+      isOnline: isOnlineRef.current,
+      updatedAt: Date.now(),
+      ...extra,
+    };
+  }, []);
+
+  const persistSessionSnapshot = useCallback(async (extra = {}) => {
+    const mid = meetingIdRef.current;
+    if (!mid) return;
+    if (
+      statusRef.current !== RECORDING_STATES.RECORDING &&
+      statusRef.current !== RECORDING_STATES.PAUSED
+    ) {
+      return;
+    }
+
+    const liveElapsed =
+      statusRef.current === RECORDING_STATES.RECORDING && activeStartWallMsRef.current !== null
+        ? Math.max(
+            elapsedRef.current,
+            Math.floor((accumulatedMsRef.current + (Date.now() - activeStartWallMsRef.current)) / 1000)
+          )
+        : elapsedRef.current;
+
+    const snapshot = {
+      meetingId: mid,
+      userId: user?.id || '',
+      title: titleRef.current,
+      audioSource: audioSourceRef.current,
+      transcriptLanguage: transcriptLanguageRef.current,
+      detectedLanguages: detectedLanguagesRef.current,
+      outputLanguage: outputLanguageRef.current,
+      template: templateRef.current,
+      status: statusRef.current === RECORDING_STATES.PAUSED ? 'paused' : 'recording',
+      elapsedSeconds: liveElapsed,
+      lastChunkSeq: Math.max(chunkSeqRef.current, lastUploadedSeqRef.current),
+      lastCaptureAt: lastCaptureAtRef.current,
+      unloadedAt: extra.unloadedAt || null,
+      segments: segmentsRef.current,
+      highlights: highlightsRef.current,
+      interruptionGaps: interruptionGapsRef.current,
+      mimeType: audioEngineRef.current?.mimeType || '',
+    };
+
+    recoveryStore.save(snapshot);
+    publishDebugSnapshot();
+    if (!extra.syncOnly) {
+      await audioBackupDb.saveSession(snapshot);
+    }
+  }, [user?.id, publishDebugSnapshot]);
+
+  // Keep refs & IndexedDB session snapshot synchronized continuously
   useEffect(() => {
     segmentsRef.current = segments;
-    if (
-      meetingIdRef.current &&
-      (status === RECORDING_STATES.RECORDING || status === RECORDING_STATES.PAUSED)
-    ) {
-      recoveryStore.save({
-        meetingId: meetingIdRef.current,
-        title,
-        audioSource,
-        transcriptLanguage,
-        detectedLanguages,
-        outputLanguage,
-        elapsedSeconds: elapsedRef.current,
-        segments,
-      });
-    }
-  }, [segments, title, audioSource, transcriptLanguage, outputLanguage, status]);
+    highlightsRef.current = highlightsSaved;
+    detectedLanguagesRef.current = detectedLanguages;
+    persistSessionSnapshot();
+  }, [
+    segments,
+    highlightsSaved,
+    detectedLanguages,
+    title,
+    audioSource,
+    transcriptLanguage,
+    outputLanguage,
+    template,
+    status,
+    persistSessionSnapshot,
+  ]);
 
-  // Keep elapsed duration ticking and monitor silence continuously across internal routes
+  // Flush queued audio chunks from IndexedDB in strict ascending sequence order
+  const flushPendingChunks = useCallback(async (overrideMeetingId = null) => {
+    const targetMeetingId = overrideMeetingId || meetingIdRef.current;
+    if (!targetMeetingId || !isOnlineRef.current) return false;
+    if (!localStorage.getItem('vinxa_token')) return false;
+
+    if (flushPromiseRef.current) {
+      return flushPromiseRef.current;
+    }
+
+    const work = (async () => {
+      try {
+        const pending = await audioBackupDb.getPendingChunks(targetMeetingId);
+        if (pending.length === 0) {
+          setSyncStats((s) => ({ ...s, pendingChunks: 0, uploading: false }));
+          return true;
+        }
+
+        setSyncStats((s) => ({ ...s, pendingChunks: pending.length, uploading: true }));
+
+        let idx = 0;
+        while (idx < pending.length) {
+          if (!isOnlineRef.current) break;
+
+          // Build a bounded batch (max 8 chunks and <= 900 KB raw bytes)
+          const batch = [];
+          let batchBytes = 0;
+          while (idx < pending.length && batch.length < 8) {
+            const item = pending[idx];
+            const size = item.byteLength || item.buffer?.byteLength || 0;
+            if (batch.length > 0 && batchBytes + size > 900 * 1024) break;
+            batch.push(item);
+            batchBytes += size;
+            idx += 1;
+          }
+
+          const payload = {
+            chunks: batch.map((c) => ({
+              seq: c.seq,
+              audioBase64: arrayBufferToBase64(c.buffer),
+              mimeType: c.mimeType || 'audio/webm',
+              clientSentAt: c.clientSentAt,
+            })),
+          };
+
+          try {
+            const { data } = await api.post(
+              `/meetings/${targetMeetingId}/audio-chunks`,
+              payload
+            );
+            const confirmed = [
+              ...(data?.persistedSeqs || []),
+              ...(data?.deduplicatedSeqs || []),
+            ];
+            if (confirmed.length > 0) {
+              await audioBackupDb.deleteConfirmedChunks(targetMeetingId, confirmed);
+              const maxConfirmed = Math.max(...confirmed, lastUploadedSeqRef.current);
+              lastUploadedSeqRef.current = maxConfirmed;
+            }
+            const remaining = await audioBackupDb.countPendingChunks(targetMeetingId);
+            setSyncStats((s) => ({
+              ...s,
+              lastChunkSeq: Math.max(s.lastChunkSeq, data?.lastChunkSeq || lastUploadedSeqRef.current),
+              lastUploadAt: data?.lastUploadAt || new Date().toISOString(),
+              pendingChunks: remaining,
+            }));
+          } catch {
+            for (const item of batch) {
+              await audioBackupDb.markChunkRetry(targetMeetingId, item.seq);
+            }
+            const remaining = await audioBackupDb.countPendingChunks(targetMeetingId);
+            setSyncStats((s) => ({ ...s, pendingChunks: remaining, uploading: false }));
+            return false;
+          }
+        }
+
+        const remaining = await audioBackupDb.countPendingChunks(targetMeetingId);
+        setSyncStats((s) => ({ ...s, pendingChunks: remaining, uploading: false }));
+        return remaining === 0;
+      } finally {
+        flushPromiseRef.current = null;
+      }
+    })();
+
+    flushPromiseRef.current = work;
+    return work;
+  }, []);
+
+  // Track browser online/offline transitions and periodically retry queued chunks
+  useEffect(() => {
+    const handleOnline = () => {
+      isOnlineRef.current = true;
+      setSyncStats((s) => ({ ...s, isOnline: true }));
+      if (meetingIdRef.current) {
+        flushPendingChunks(meetingIdRef.current);
+      }
+    };
+    const handleOffline = () => {
+      isOnlineRef.current = false;
+      setSyncStats((s) => ({ ...s, isOnline: false, uploading: false }));
+    };
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    const retryTimer = setInterval(() => {
+      if (meetingIdRef.current && isOnlineRef.current) {
+        audioBackupDb.countPendingChunks(meetingIdRef.current).then((count) => {
+          if (count > 0) flushPendingChunks(meetingIdRef.current);
+        });
+      }
+    }, 8000);
+
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+      clearInterval(retryTimer);
+    };
+  }, [flushPendingChunks]);
+
+  // Keep wall-clock accurate duration ticking and monitor silence across internal routes
   useEffect(() => {
     if (status !== RECORDING_STATES.RECORDING) {
+      if (activeStartWallMsRef.current !== null) {
+        accumulatedMsRef.current += Math.max(0, Date.now() - activeStartWallMsRef.current);
+        activeStartWallMsRef.current = null;
+      }
       silentMsRef.current = 0;
       if (status !== RECORDING_STATES.PAUSED) setAudioWarning('');
       return undefined;
     }
 
+    if (activeStartWallMsRef.current === null) {
+      activeStartWallMsRef.current = Date.now();
+    }
+
     const timer = setInterval(() => {
-      elapsedRef.current += 1;
-      setElapsedSeconds(elapsedRef.current);
+      const totalMs =
+        accumulatedMsRef.current +
+        (activeStartWallMsRef.current ? Date.now() - activeStartWallMsRef.current : 0);
+      const nextSeconds = Math.floor(totalMs / 1000);
+      if (nextSeconds !== elapsedRef.current) {
+        elapsedRef.current = nextSeconds;
+        setElapsedSeconds(nextSeconds);
+        if (nextSeconds % 3 === 0) {
+          persistSessionSnapshot();
+        } else {
+          publishDebugSnapshot();
+        }
+      }
 
       const level = audioEngineRef.current?.getInputLevel?.();
       if (level) {
         if (level.peak <= 4) {
-          silentMsRef.current += 1000;
+          silentMsRef.current += 500;
           if (silentMsRef.current >= 4000) {
-            setAudioWarning((cur) =>
-              cur ||
-              'Selected audio source appears silent (0% signal). Verify your microphone is unmuted or tab audio is playing.'
+            setAudioWarning(
+              (cur) =>
+                cur ||
+                'Selected audio source appears silent (0% signal). Verify your microphone is unmuted or tab audio is playing.'
             );
           }
         } else {
@@ -168,25 +454,39 @@ export function RecordingProvider({ children }) {
           setAudioWarning((cur) => (cur?.includes('silent') ? '' : cur));
         }
       }
-    }, 1000);
+    }, 500);
 
     return () => clearInterval(timer);
   }, [status]);
 
-  // Warn user before closing browser tab or refreshing while recording is active across any /app/* route
+  // Warn user before closing tab or refreshing ONLY while recording/paused is genuinely active
+  // Never auto-stop, finalize, or delete on beforeunload, pagehide, or visibilitychange
   useEffect(() => {
     const handleBeforeUnload = (e) => {
       if (
         statusRef.current === RECORDING_STATES.RECORDING ||
         statusRef.current === RECORDING_STATES.PAUSED
       ) {
+        persistSessionSnapshot({ syncOnly: true, unloadedAt: Date.now() });
         e.preventDefault();
         e.returnValue = '';
       }
     };
+    const handlePageHide = () => {
+      if (
+        statusRef.current === RECORDING_STATES.RECORDING ||
+        statusRef.current === RECORDING_STATES.PAUSED
+      ) {
+        persistSessionSnapshot({ unloadedAt: Date.now() });
+      }
+    };
     window.addEventListener('beforeunload', handleBeforeUnload);
-    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
-  }, []);
+    window.addEventListener('pagehide', handlePageHide);
+    return () => {
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      window.removeEventListener('pagehide', handlePageHide);
+    };
+  }, [persistSessionSnapshot]);
 
   const cleanupSocket = () => {
     if (socketRef.current) {
@@ -198,7 +498,7 @@ export function RecordingProvider({ children }) {
     }
   };
 
-  // Cleanup ONLY when leaving the authenticated workspace (logout / app unmount)
+  // Cleanup ONLY when the entire authenticated workspace unmounts (logout)
   useEffect(() => {
     return () => {
       audioEngineRef.current?.releaseAll();
@@ -217,11 +517,6 @@ export function RecordingProvider({ children }) {
     const avgMs = Math.round(sum / samples.length);
     const minMs = Math.min(...samples);
     const maxMs = Math.max(...samples);
-    if (e2eMs > 2000) {
-      console.warn(
-        `[Latency] End-to-end lag ${e2eMs}ms exceeded 2000ms target (serverToStt: ${seg.serverToSttMs ?? 'n/a'}ms)`
-      );
-    }
     setLatencyStats({
       lastMs: e2eMs,
       avgMs,
@@ -250,15 +545,24 @@ export function RecordingProvider({ children }) {
     });
   };
 
-  const resetCompletedSession = () => {
+  const resetCompletedSession = useCallback(() => {
     meetingIdRef.current = null;
+    setActiveMeetingId(null);
     clientSessionIdRef.current = null;
     elapsedRef.current = 0;
+    accumulatedMsRef.current = 0;
+    activeStartWallMsRef.current = null;
+    lastCaptureAtRef.current = null;
+    pendingGapRef.current = null;
+    interruptionGapsRef.current = [];
+    sessionJoinedOnSocketRef.current = false;
     silentMsRef.current = 0;
     segmentsRef.current = [];
+    highlightsRef.current = [];
     seenIdsRef.current = new Set();
     latencySamplesRef.current = [];
-    emittedChunkCountRef.current = 0;
+    chunkSeqRef.current = 0;
+    lastUploadedSeqRef.current = 0;
     hasCustomTranscriptLangRef.current = false;
     const defaultLang = user?.preferences?.defaultTranscriptLanguage || 'auto';
     transcriptLanguageRef.current = defaultLang;
@@ -270,332 +574,53 @@ export function RecordingProvider({ children }) {
     setDetectedLanguages([]);
     setInterimSegment(null);
     setHighlightsSaved([]);
+    setInterruptionGaps([]);
     setLatencyStats(INITIAL_LATENCY);
+    setSyncStats({
+      ...INITIAL_SYNC_STATS,
+      isOnline: isOnlineRef.current,
+    });
     setSourceInfo({ micLabel: null, tabLabel: null, mimeType: '' });
     setAudioWarning('');
     setErrorBanner('');
     setErrorRecoverable(false);
+    setRestoredSessionNotice('');
+    setNeedsAudioReattachSynced(false);
+    setNotesState(INITIAL_NOTES_STATE);
+    setSummaryState(INITIAL_SUMMARY_STATE);
     setSttState({ status: 'idle', message: '' });
     setSocketState('disconnected');
     setStatusSynced(RECORDING_STATES.IDLE);
-  };
+    publishDebugSnapshot({ needsAudioReattach: false });
+  }, [user?.preferences?.defaultTranscriptLanguage, publishDebugSnapshot]);
 
-  const setupSocket = (token) => {
-    cleanupSocket();
-    isInitialConnectRef.current = true;
-
-    const socket = createRecordingSocket(token);
-    socketRef.current = socket;
-
-    socket.on('connect', () => {
-      setSocketState('connected');
-      const transportName = socket.io?.engine?.transport?.name || 'unknown';
-      console.info(`[Socket] Connected to Vinxa streaming server (transport: ${transportName})`);
-      socket.io?.engine?.once?.('upgrade', (transport) => {
-        console.info(`[Socket] Transport upgraded to: ${transport?.name}`);
-      });
-
-      const wasReconnect = !isInitialConnectRef.current;
-      isInitialConnectRef.current = false;
-
-      if (
-        wasReconnect &&
-        meetingIdRef.current &&
-        (statusRef.current === RECORDING_STATES.RECORDING ||
-          statusRef.current === RECORDING_STATES.PAUSED)
-      ) {
-        audioEngineRef.current?.haltRecorderForRestart();
-        socket.emit(
-          'start-session',
-          {
-            meetingId: meetingIdRef.current,
-            clientSessionId: clientSessionIdRef.current,
-            title: titleRef.current,
-            audioSource: audioSourceRef.current,
-            transcriptLanguage: transcriptLanguageRef.current,
-            outputLanguage: outputLanguageRef.current,
-            template: templateRef.current,
-            timeOffsetSeconds: elapsedRef.current,
-            mimeType: audioEngineRef.current?.mimeType || '',
-          },
-          (ack) => {
-            if (ack?.ok && statusRef.current === RECORDING_STATES.RECORDING) {
-              audioEngineRef.current?.restartRecorder(250);
-            }
-          }
-        );
-      }
-    });
-
-    socket.on('disconnect', (reason) => {
-      setSocketState('disconnected');
-      console.warn('[Socket] Disconnected:', reason);
-      if (statusRef.current === RECORDING_STATES.RECORDING) {
-        audioEngineRef.current?.haltRecorderForRestart();
-      }
-      if (statusRef.current === RECORDING_STATES.PROCESSING) {
-        setStatusSynced(RECORDING_STATES.ERROR);
-        setErrorBanner(
-          'Connection lost while generating AI notes. Your transcript is preserved locally for recovery.'
-        );
-      }
-    });
-
-    socket.io.on('reconnect_attempt', () => {
-      setSocketState('reconnecting');
-    });
-
-    socket.io.on('reconnect_failed', () => {
-      setSocketState('error');
-      setErrorBanner(
-        'Unable to reconnect to the streaming server automatically. Your transcript is preserved locally — stop recording or refresh to recover.'
-      );
-    });
-
-    socket.on('connect_error', (err) => {
-      if (statusRef.current === RECORDING_STATES.RECORDING || statusRef.current === RECORDING_STATES.PAUSED) {
-        setSocketState('reconnecting');
-      } else {
-        setSocketState('disconnected');
-      }
-      console.warn('[Socket] Connection error:', err?.message || 'unknown');
-    });
-
-    socket.on('stt-status', (payload) => {
-      const nextStatus = payload.status || 'unknown';
-      setSttState({
-        status: nextStatus,
-        message: payload.message || '',
-      });
-
-      if (nextStatus === 'connected') {
-        sttRestartCountRef.current = 0;
-        isRestartingSttRef.current = false;
-        console.info('[Transcription] Deepgram live stream ready');
-      } else if (nextStatus === 'error') {
-        console.error('[Transcription] STT error:', payload.code || '', payload.message);
-        setErrorBanner(payload.message || 'Deepgram connection failed.');
-      } else if (nextStatus === 'disconnected' && statusRef.current === RECORDING_STATES.RECORDING) {
-        console.warn(
-          `[Transcription] STT stream disconnected (code: ${payload.code ?? 'n/a'}, reason: ${payload.reason || 'none'}, forwardedChunks: ${payload.forwardedChunks ?? 'n/a'})`
-        );
-        if (!isRestartingSttRef.current && sttRestartCountRef.current < 5 && socket.connected) {
-          isRestartingSttRef.current = true;
-          sttRestartCountRef.current += 1;
-          audioEngineRef.current?.haltRecorderForRestart();
-          console.info(
-            `[Transcription] Reconnecting STT stream (attempt ${sttRestartCountRef.current}/5)...`
-          );
-          setTimeout(() => {
-            if (statusRef.current !== RECORDING_STATES.RECORDING || !socket.connected) {
-              isRestartingSttRef.current = false;
-              return;
-            }
-            socket.emit(
-              'restart-stt-stream',
-              {
-                timeOffsetSeconds: elapsedRef.current,
-                mimeType: audioEngineRef.current?.mimeType || '',
-              },
-              (ack) => {
-                isRestartingSttRef.current = false;
-                if (ack?.ok && ack?.sttReady && statusRef.current === RECORDING_STATES.RECORDING) {
-                  audioEngineRef.current?.restartRecorder(250);
-                } else if (ack?.sttError) {
-                  setErrorBanner(ack.sttError);
-                }
-              }
-            );
-          }, 800);
-        }
-      }
-    });
-
-    socket.on('transcript-partial', (seg) => {
-      recordLatencySample(seg);
-      noteDetectedLanguage(seg);
-      setInterimSegment(seg);
-    });
-
-    socket.on('transcript-final', (seg) => {
-      recordLatencySample(seg);
-      console.info(
-        `[Transcription] Final event received (${seg?.speaker} @ ${seg?.timestampLabel}):`,
-        seg?.text?.slice(0, 80)
-      );
-      appendFinalSegment(seg);
-    });
-
-    socket.on('session-started', (payload) => {
-      console.info(
-        `[Socket] session-started acknowledged (meeting: ${payload?.meetingId}, sttReady: ${payload?.sttReady})`
-      );
-    });
-
-    socket.on('session-processing', (payload) => {
-      console.info(`[Transcription] Server processing notes (meeting: ${payload?.meetingId})`);
-    });
-
-    socket.on('session-error', (err) => {
-      const message = err?.message || 'Recording session error.';
-      setErrorBanner(message);
-      if (statusRef.current === RECORDING_STATES.PROCESSING) {
-        setStatusSynced(RECORDING_STATES.ERROR);
-      }
-    });
-
-    socket.on('session-completed', ({ meetingId }) => {
-      recoveryStore.clear();
-      setRecoveryCandidate(null);
+  const setupSocket = useCallback(
+    (token) => {
       cleanupSocket();
-      resetCompletedSession();
-      navigate(`/app/meetings/${meetingId}`);
-    });
+      isInitialConnectRef.current = true;
+      sessionJoinedOnSocketRef.current = false;
 
-    return socket;
-  };
+      const socket = createRecordingSocket(token);
+      socketRef.current = socket;
 
-  const stopRecording = async () => {
-    if (
-      statusRef.current !== RECORDING_STATES.RECORDING &&
-      statusRef.current !== RECORDING_STATES.PAUSED
-    ) {
-      return;
-    }
+      socket.on('connect', () => {
+        setSocketState('connected');
+        const wasReconnect = !isInitialConnectRef.current;
+        isInitialConnectRef.current = false;
 
-    setStatusSynced(RECORDING_STATES.STOPPING);
-    setInterimSegment(null);
-
-    await audioEngineRef.current?.releaseAll();
-    setAudioEngine(null);
-    console.info(`[Socket] Total audio chunks emitted: ${emittedChunkCountRef.current}`);
-
-    const socket = socketRef.current;
-    if (socket && socket.connected) {
-      setStatusSynced(RECORDING_STATES.PROCESSING);
-      socket.emit(
-        'stop-session',
-        {
-          meetingId: meetingIdRef.current,
-          title: titleRef.current,
-          outputLanguage: outputLanguageRef.current,
-          template: templateRef.current,
-          durationSeconds: elapsedRef.current,
-          recoveredTranscript: segmentsRef.current,
-          latencyMetrics:
-            latencySamplesRef.current.length > 0
-              ? {
-                  sampleCount: latencyStats.sampleCount,
-                  avgEndToEndMs: latencyStats.avgMs,
-                  minEndToEndMs: latencyStats.minMs,
-                  maxEndToEndMs: latencyStats.maxMs,
-                  lastMeasuredMs: latencyStats.lastMs,
-                }
-              : null,
-        },
-        (ack) => {
-          if (!ack?.ok) {
-            setErrorBanner(ack?.error || t('record.errFinalizeFailed'));
-            setStatusSynced(RECORDING_STATES.ERROR);
-            return;
-          }
-          console.info(
-            `[Transcription] Backend confirmed chunks received: ${ack.chunksReceived ?? 'n/a'}, forwarded to Deepgram: ${ack.forwardedChunks ?? 'n/a'}`
-          );
+        if (meetingIdRef.current) {
+          flushPendingChunks(meetingIdRef.current);
         }
-      );
-    } else if (meetingIdRef.current) {
-      setErrorBanner(t('record.errLostOnStop'));
-      setStatusSynced(RECORDING_STATES.ERROR);
-    } else {
-      resetCompletedSession();
-    }
-  };
 
-  const startRecording = async (resumeFromRecovery = false) => {
-    if (isStartingRef.current || statusRef.current === RECORDING_STATES.RECORDING) {
-      return;
-    }
-    isStartingRef.current = true;
-    setErrorBanner('');
-    setAudioWarning('');
-    setSttState({ status: 'idle', message: '' });
+        const shouldJoinExisting =
+          Boolean(meetingIdRef.current) &&
+          (statusRef.current === RECORDING_STATES.RECORDING ||
+            statusRef.current === RECORDING_STATES.PAUSED) &&
+          (wasReconnect || !sessionJoinedOnSocketRef.current);
 
-    const support = checkBrowserSupport();
-    if (!support.supported) {
-      isStartingRef.current = false;
-      setStatusSynced(RECORDING_STATES.ERROR);
-      setErrorBanner(t('record.errUnsupportedBrowser'));
-      return;
-    }
-
-    const token = localStorage.getItem('vinxa_token');
-    if (!token) {
-      isStartingRef.current = false;
-      navigate('/auth?mode=login');
-      return;
-    }
-
-    if (!clientSessionIdRef.current) {
-      clientSessionIdRef.current = `cs-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    }
-    setStatusSynced(RECORDING_STATES.REQUESTING_PERMISSION);
-
-    try {
-      const engine = new VinxaAudioEngine();
-      audioEngineRef.current = engine;
-      setAudioEngine(engine);
-
-      const acquired = await engine.acquireStreams(audioSourceRef.current);
-      setSourceInfo({
-        micLabel: acquired.micLabel,
-        tabLabel: acquired.tabLabel,
-        mimeType: acquired.mimeType,
-      });
-
-      let activeTxLang = transcriptLanguageRef.current;
-      let activeOutLang = outputLanguageRef.current;
-
-      if (!resumeFromRecovery) {
-        meetingIdRef.current = null;
-        elapsedRef.current = 0;
-        setElapsedSeconds(0);
-        setSegments([]);
-        setDetectedLanguages([]);
-        setInterimSegment(null);
-        setHighlightsSaved([]);
-        latencySamplesRef.current = [];
-        setLatencyStats(INITIAL_LATENCY);
-        seenIdsRef.current = new Set();
-      } else if (recoveryCandidate) {
-        meetingIdRef.current = recoveryCandidate.meetingId;
-        elapsedRef.current = recoveryCandidate.elapsedSeconds || 0;
-        setElapsedSeconds(elapsedRef.current);
-        setTitle(recoveryCandidate.title || titleRef.current);
-        if (recoveryCandidate.transcriptLanguage) {
-          activeTxLang = recoveryCandidate.transcriptLanguage;
-          setTranscriptLanguage(activeTxLang, { custom: true });
-        }
-        if (recoveryCandidate.outputLanguage) {
-          activeOutLang = recoveryCandidate.outputLanguage;
-          setOutputLanguage(activeOutLang);
-        }
-        const restored = recoveryCandidate.segments || [];
-        seenIdsRef.current = new Set(restored.map((s) => s.segmentId));
-        setDetectedLanguages([
-          ...new Set(restored.map((s) => String(s?.language || '').trim().toLowerCase()).filter(Boolean)),
-        ]);
-        setSegments(restored);
-      }
-
-      const socket = setupSocket(token);
-
-      const sessionAck = await new Promise((resolve, reject) => {
-        const timeout = setTimeout(() => {
-          reject(new Error(t('record.errConnectTimeout')));
-        }, 15000);
-
-        socket.once('connect', () => {
+        if (shouldJoinExisting) {
+          // Keep MediaRecorder capturing continuously into IndexedDB until start-session ACKs,
+          // then restartRecorder(250) emits a fresh WebM header for live STT without dropping local audio.
           socket.emit(
             'start-session',
             {
@@ -603,72 +628,218 @@ export function RecordingProvider({ children }) {
               clientSessionId: clientSessionIdRef.current,
               title: titleRef.current,
               audioSource: audioSourceRef.current,
-              transcriptLanguage: activeTxLang,
-              outputLanguage: activeOutLang,
+              transcriptLanguage: transcriptLanguageRef.current,
+              outputLanguage: outputLanguageRef.current,
               template: templateRef.current,
               timeOffsetSeconds: elapsedRef.current,
-              mimeType: acquired.mimeType || '',
+              mimeType: audioEngineRef.current?.mimeType || '',
             },
             (ack) => {
-              clearTimeout(timeout);
-              if (!ack?.ok) {
-                reject(new Error(ack?.error || t('record.errInitFailed')));
-                return;
+              if (ack?.ok) {
+                sessionJoinedOnSocketRef.current = true;
+                lastUploadedSeqRef.current = Math.max(
+                  lastUploadedSeqRef.current,
+                  ack.lastChunkSeq || 0
+                );
+                if (statusRef.current === RECORDING_STATES.RECORDING) {
+                  audioEngineRef.current?.restartRecorder(250);
+                  publishDebugSnapshot();
+                }
               }
-              meetingIdRef.current = ack.meetingId;
-              resolve(ack);
             }
           );
-        });
-
-        socket.once('connect_error', (err) => {
-          clearTimeout(timeout);
-          reject(new Error(err?.message || t('record.errConnectFailed')));
-        });
+        }
       });
 
-      console.info(
-        `[Transcription] Session ready (meeting: ${sessionAck.meetingId}, sttReady: ${sessionAck.sttReady})`
-      );
+      socket.on('disconnect', (reason) => {
+        sessionJoinedOnSocketRef.current = false;
+        setSocketState('disconnected');
+        console.warn('[Socket] Disconnected (recording preserved locally):', reason);
+        // Never finalize/stop recording when socket drops; keep MediaRecorder capturing to IndexedDB
+      });
 
-      if (sessionAck.sttError) {
-        setErrorBanner(sessionAck.sttError);
-      }
+      socket.io.on('reconnect_attempt', () => {
+        setSocketState('reconnecting');
+      });
 
-      emittedChunkCountRef.current = 0;
-      setRecoveryCandidate(null);
-      setStatusSynced(RECORDING_STATES.RECORDING);
+      socket.io.on('reconnect_failed', () => {
+        setSocketState('error');
+        setErrorRecoverable(true);
+        setErrorBanner(
+          'Streaming server unreachable. Audio is still buffering safely in IndexedDB and will sync when connectivity returns.'
+        );
+      });
 
+      socket.on('connect_error', () => {
+        if (
+          statusRef.current === RECORDING_STATES.RECORDING ||
+          statusRef.current === RECORDING_STATES.PAUSED
+        ) {
+          setSocketState('reconnecting');
+        } else {
+          setSocketState('disconnected');
+        }
+      });
+
+      socket.on('stt-status', (payload) => {
+        const nextStatus = payload.status || 'unknown';
+        setSttState({
+          status: nextStatus,
+          message: payload.message || '',
+        });
+
+        if (nextStatus === 'connected') {
+          sttRestartCountRef.current = 0;
+          isRestartingSttRef.current = false;
+        } else if (nextStatus === 'error') {
+          setErrorBanner(payload.message || 'Deepgram connection failed.');
+        } else if (nextStatus === 'disconnected' && statusRef.current === RECORDING_STATES.RECORDING) {
+          if (!isRestartingSttRef.current && sttRestartCountRef.current < 5 && socket.connected) {
+            isRestartingSttRef.current = true;
+            sttRestartCountRef.current += 1;
+            setTimeout(() => {
+              if (statusRef.current !== RECORDING_STATES.RECORDING || !socket.connected) {
+                isRestartingSttRef.current = false;
+                return;
+              }
+              socket.emit(
+                'restart-stt-stream',
+                {
+                  timeOffsetSeconds: elapsedRef.current,
+                  mimeType: audioEngineRef.current?.mimeType || '',
+                },
+                (ack) => {
+                  isRestartingSttRef.current = false;
+                  if (ack?.ok && ack?.sttReady && statusRef.current === RECORDING_STATES.RECORDING) {
+                    audioEngineRef.current?.restartRecorder(250);
+                  } else if (ack?.sttError) {
+                    setErrorBanner(ack.sttError);
+                  }
+                }
+              );
+            }, 800);
+          }
+        }
+      });
+
+      socket.on('transcript-partial', (seg) => {
+        recordLatencySample(seg);
+        noteDetectedLanguage(seg);
+        setInterimSegment(seg);
+      });
+
+      socket.on('transcript-final', (seg) => {
+        recordLatencySample(seg);
+        appendFinalSegment(seg);
+      });
+
+      socket.on('session-error', (err) => {
+        setErrorBanner(err?.message || 'Recording session error.');
+      });
+
+      return socket;
+    },
+    [flushPendingChunks]
+  );
+
+  const wireEngineCallbacks = useCallback(
+    (engine) => {
       engine.startRecorder({
         timesliceMs: 250,
-        onChunk: (arrayBuffer) => {
-          const canSend =
+        onChunk: async (arrayBuffer) => {
+          const mid = meetingIdRef.current;
+          if (!mid) return;
+          const canCapture =
             statusRef.current === RECORDING_STATES.RECORDING ||
             statusRef.current === RECORDING_STATES.STOPPING;
-          if (socketRef.current?.connected && canSend) {
-            socketRef.current.emit('audio-chunk', {
-              audio: arrayBuffer,
-              clientSentAt: Date.now(),
-            });
-            emittedChunkCountRef.current += 1;
-            if (
-              emittedChunkCountRef.current === 1 ||
-              emittedChunkCountRef.current % 20 === 0
-            ) {
-              console.info(
-                `[Socket] Emitted audio chunk #${emittedChunkCountRef.current} (${arrayBuffer.byteLength} bytes)`
-              );
+          if (!canCapture) return;
+
+          const seq = ++chunkSeqRef.current;
+          const sentAt = Date.now();
+          const mimeType = engine.mimeType || 'audio/webm';
+          lastCaptureAtRef.current = sentAt;
+
+          if (pendingGapRef.current) {
+            const pendingGap = pendingGapRef.current;
+            pendingGapRef.current = null;
+            const startedMs = new Date(pendingGap.startedAt).getTime();
+            const gapRecord = {
+              reason: pendingGap.reason || 'browser_reload_or_reopen',
+              startedAt: pendingGap.startedAt,
+              endedAt: new Date(sentAt).toISOString(),
+              durationMs: Number.isFinite(startedMs) ? Math.max(0, sentAt - startedMs) : 0,
+              seqBefore: pendingGap.seqBefore || 0,
+              seqAfter: seq,
+            };
+            interruptionGapsRef.current = [...interruptionGapsRef.current, gapRecord];
+            setInterruptionGaps(interruptionGapsRef.current);
+            publishDebugSnapshot();
+            if (isOnlineRef.current) {
+              api.post(`/meetings/${mid}/gaps`, gapRecord).catch(() => {
+                // Retained in interruptionGapsRef & flushed during finalization if needed
+              });
             }
           } else {
-            console.warn(
-              `[Socket] Dropped audio chunk (${arrayBuffer.byteLength} bytes) — connected=${Boolean(socketRef.current?.connected)}, status=${statusRef.current}`
+            publishDebugSnapshot();
+          }
+
+          // Always persist locally in IndexedDB first (never localStorage)
+          await audioBackupDb.putChunk({
+            meetingId: mid,
+            seq,
+            arrayBuffer,
+            mimeType,
+            clientSentAt: sentAt,
+          });
+          const pendingNow = await audioBackupDb.countPendingChunks(mid);
+          setSyncStats((s) => ({ ...s, pendingChunks: pendingNow }));
+
+          const socket = socketRef.current;
+          if (socket?.connected && isOnlineRef.current) {
+            socket.emit(
+              'audio-chunk',
+              {
+                meetingId: mid,
+                seq,
+                audio: arrayBuffer,
+                mimeType,
+                clientSentAt: sentAt,
+              },
+              async (ack) => {
+                if (ack?.ok && ack?.persisted) {
+                  await audioBackupDb.deleteConfirmedChunks(mid, [seq]);
+                  lastUploadedSeqRef.current = Math.max(lastUploadedSeqRef.current, seq);
+                  const remaining = await audioBackupDb.countPendingChunks(mid);
+                  setSyncStats((s) => ({
+                    ...s,
+                    lastChunkSeq: Math.max(s.lastChunkSeq, seq),
+                    lastUploadAt: ack.uploadedAt || new Date().toISOString(),
+                    pendingChunks: remaining,
+                  }));
+                }
+              }
             );
           }
         },
-        onExternalStop: (reason) => {
+        onExternalStop: async (reason) => {
+          const capturedAt = lastCaptureAtRef.current || Date.now();
+          pendingGapRef.current = {
+            reason: 'audio_source_interrupted',
+            startedAt: new Date(capturedAt).toISOString(),
+            seqBefore: Math.max(chunkSeqRef.current, lastUploadedSeqRef.current),
+          };
+          await audioEngineRef.current?.releaseAll();
+          audioEngineRef.current = null;
+          setAudioEngine(null);
+          setNeedsAudioReattachSynced(true);
+          setStatusSynced(RECORDING_STATES.PAUSED);
+          setErrorRecoverable(true);
           setAudioWarning(reason);
-          setErrorBanner(`${reason} Finishing and saving your recording...`);
-          stopRecording();
+          setRestoredSessionNotice(
+            `${reason} Recording stays active safely. Click Continue Audio to reconnect audio or Stop Recording to finalize.`
+          );
+          socketRef.current?.emit('pause-session', { durationSeconds: elapsedRef.current });
+          publishDebugSnapshot({ needsAudioReattach: true });
         },
         onTrackStateChange: ({ source, state }) => {
           if (state === 'muted') {
@@ -685,17 +856,596 @@ export function RecordingProvider({ children }) {
           setErrorBanner(msg);
         },
       });
-      isStartingRef.current = false;
+    },
+    []
+  );
+
+  // Start a new recording OR attach live audio to an already-restored active meeting
+  const startRecording = useCallback(
+    async ({ attachToExisting = false } = {}) => {
+      if (isStartingRef.current || statusRef.current === RECORDING_STATES.RECORDING) {
+        return;
+      }
+      isStartingRef.current = true;
+      setErrorBanner('');
+      setAudioWarning('');
+      setSttState({ status: 'idle', message: '' });
+
+      const support = checkBrowserSupport();
+      if (!support.supported) {
+        isStartingRef.current = false;
+        setStatusSynced(RECORDING_STATES.ERROR);
+        setErrorBanner(t('record.errUnsupportedBrowser'));
+        return;
+      }
+
+      const token = localStorage.getItem('vinxa_token');
+      if (!token) {
+        isStartingRef.current = false;
+        navigate('/auth?mode=login');
+        return;
+      }
+
+      if (!clientSessionIdRef.current) {
+        clientSessionIdRef.current = `cs-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      }
+      setStatusSynced(RECORDING_STATES.REQUESTING_PERMISSION);
+
+      try {
+        const engine = new VinxaAudioEngine();
+        audioEngineRef.current = engine;
+        setAudioEngine(engine);
+
+        const acquired = await engine.acquireStreams(audioSourceRef.current);
+        setSourceInfo({
+          micLabel: acquired.micLabel,
+          tabLabel: acquired.tabLabel,
+          mimeType: acquired.mimeType,
+        });
+
+        const existingId = attachToExisting ? meetingIdRef.current : null;
+        if (!existingId) {
+          meetingIdRef.current = null;
+          setActiveMeetingId(null);
+          elapsedRef.current = 0;
+          accumulatedMsRef.current = 0;
+          activeStartWallMsRef.current = null;
+          setElapsedSeconds(0);
+          setSegments([]);
+          setDetectedLanguages([]);
+          setInterimSegment(null);
+          setHighlightsSaved([]);
+          setNotesState(INITIAL_NOTES_STATE);
+          setSummaryState(INITIAL_SUMMARY_STATE);
+          latencySamplesRef.current = [];
+          setLatencyStats(INITIAL_LATENCY);
+          chunkSeqRef.current = 0;
+          lastUploadedSeqRef.current = 0;
+          lastCaptureAtRef.current = null;
+          pendingGapRef.current = null;
+          interruptionGapsRef.current = [];
+          setInterruptionGaps([]);
+          seenIdsRef.current = new Set();
+        }
+
+        const socket = setupSocket(token);
+
+        let sessionAck = null;
+        if (existingId && !isOnlineRef.current) {
+          // Offline reattach for an existing meeting: record locally into IndexedDB and sync once online
+          sessionJoinedOnSocketRef.current = false;
+          setSocketState('reconnecting');
+          setErrorRecoverable(true);
+          setErrorBanner(
+            'Recording offline — audio is capturing locally in IndexedDB and will sync automatically when the backend reconnects.'
+          );
+        } else {
+          try {
+            sessionAck = await new Promise((resolve, reject) => {
+              const timeoutMs = existingId ? 4000 : 15000;
+              const timeout = setTimeout(() => {
+                socket.off('connect', handleConnect);
+                socket.off('connect_error', handleConnErr);
+                reject(new Error(t('record.errConnectTimeout')));
+              }, timeoutMs);
+
+              const handleConnect = () => {
+                socket.emit(
+                  'start-session',
+                  {
+                    meetingId: meetingIdRef.current,
+                    clientSessionId: clientSessionIdRef.current,
+                    title: titleRef.current,
+                    audioSource: audioSourceRef.current,
+                    transcriptLanguage: transcriptLanguageRef.current,
+                    outputLanguage: outputLanguageRef.current,
+                    template: templateRef.current,
+                    timeOffsetSeconds: elapsedRef.current,
+                    mimeType: acquired.mimeType || '',
+                  },
+                  (ack) => {
+                    clearTimeout(timeout);
+                    socket.off('connect_error', handleConnErr);
+                    if (!ack?.ok) {
+                      reject(new Error(ack?.error || t('record.errInitFailed')));
+                      return;
+                    }
+                    sessionJoinedOnSocketRef.current = true;
+                    meetingIdRef.current = ack.meetingId;
+                    setActiveMeetingId(ack.meetingId);
+                    resolve(ack);
+                  }
+                );
+              };
+
+              const handleConnErr = (err) => {
+                clearTimeout(timeout);
+                socket.off('connect', handleConnect);
+                reject(new Error(err?.message || t('record.errConnectFailed')));
+              };
+
+              socket.once('connect', handleConnect);
+              socket.once('connect_error', handleConnErr);
+            });
+          } catch (connectErr) {
+            if (!existingId) {
+              throw connectErr;
+            }
+            // Existing meeting reattach: degrade cleanly to offline IndexedDB capture while socket retries
+            sessionJoinedOnSocketRef.current = false;
+            setSocketState('reconnecting');
+            setErrorRecoverable(true);
+            setErrorBanner(
+              'Backend temporarily unreachable. Audio capture continues locally in IndexedDB and will sync automatically on reconnect.'
+            );
+          }
+        }
+
+        if (sessionAck?.sttError) {
+          setErrorBanner(sessionAck.sttError);
+        }
+
+        chunkSeqRef.current = Math.max(chunkSeqRef.current, sessionAck?.lastChunkSeq || 0);
+        lastUploadedSeqRef.current = Math.max(
+          lastUploadedSeqRef.current,
+          sessionAck?.lastChunkSeq || 0
+        );
+        activeStartWallMsRef.current = Date.now();
+        setNeedsAudioReattachSynced(false);
+        setRestoredSessionNotice('');
+        setStatusSynced(RECORDING_STATES.RECORDING);
+
+        wireEngineCallbacks(engine);
+        publishDebugSnapshot({ needsAudioReattach: false });
+        if (meetingIdRef.current && isOnlineRef.current) {
+          flushPendingChunks(meetingIdRef.current);
+        }
+        isStartingRef.current = false;
+      } catch (err) {
+        isStartingRef.current = false;
+        await audioEngineRef.current?.releaseAll();
+        audioEngineRef.current = null;
+        setAudioEngine(null);
+        cleanupSocket();
+        setSocketState('disconnected');
+        if (meetingIdRef.current) {
+          // Preserve active session even if stream acquisition failed cleanly
+          setNeedsAudioReattachSynced(true);
+          setStatusSynced(RECORDING_STATES.PAUSED);
+          setErrorRecoverable(true);
+          setErrorBanner(
+            err.message || 'Could not reattach audio stream. Your meeting session is preserved.'
+          );
+          publishDebugSnapshot({ needsAudioReattach: true });
+        } else {
+          setStatusSynced(RECORDING_STATES.ERROR);
+          setErrorRecoverable(Boolean(segmentsRef.current.length > 0));
+          setErrorBanner(err.message || 'Could not start recording.');
+        }
+      }
+    },
+    [flushPendingChunks, navigate, setupSocket, t, wireEngineCallbacks]
+  );
+
+  // Automatic seamless meeting recovery on mount / page refresh / tab reopen
+  useEffect(() => {
+    if (!user?.id) return;
+    if (recoveryCheckedForUserRef.current === user.id) return;
+    if (statusRef.current !== RECORDING_STATES.IDLE || meetingIdRef.current) return;
+
+    recoveryCheckedForUserRef.current = user.id;
+    let cancelled = false;
+
+    (async () => {
+      try {
+        const [idbSession, apiRes] = await Promise.all([
+          audioBackupDb.getLatestActiveSession(user.id),
+          api.get('/meetings/active').catch(() => ({ data: { meeting: null } })),
+        ]);
+        if (
+          cancelled ||
+          isStartingRef.current ||
+          statusRef.current !== RECORDING_STATES.IDLE ||
+          meetingIdRef.current
+        ) {
+          return;
+        }
+
+        const dbMeeting = apiRes?.data?.meeting || null;
+        const localHint = recoveryStore.load();
+        const candidateId = dbMeeting?._id || idbSession?.meetingId || localHint?.meetingId;
+        if (!candidateId) return;
+
+        // Ignore completed meetings already finalized earlier
+        if (!dbMeeting && !idbSession) return;
+
+        const mergedSegs = mergeClientSegments(
+          dbMeeting?.transcript || [],
+          idbSession?.segments || []
+        );
+        const mergedHighlights =
+          (dbMeeting?.notes?.highlights?.length || 0) >= (idbSession?.highlights?.length || 0)
+            ? dbMeeting?.notes?.highlights || []
+            : idbSession?.highlights || [];
+
+        const restoredSeconds = Math.max(
+          Number(dbMeeting?.durationSeconds) || 0,
+          Number(idbSession?.elapsedSeconds) || 0
+        );
+        const pendingList = await audioBackupDb.getPendingChunks(String(candidateId));
+        const maxPendingSeq =
+          pendingList.length > 0 ? Math.max(...pendingList.map((p) => p.seq)) : 0;
+        const maxSeq = Math.max(
+          dbMeeting?.audioPersistence?.lastChunkSeq || 0,
+          idbSession?.lastChunkSeq || 0,
+          maxPendingSeq
+        );
+
+        meetingIdRef.current = String(candidateId);
+        setActiveMeetingId(String(candidateId));
+        elapsedRef.current = restoredSeconds;
+        accumulatedMsRef.current = restoredSeconds * 1000;
+        activeStartWallMsRef.current = null;
+        setElapsedSeconds(restoredSeconds);
+
+        setTitle(dbMeeting?.title || idbSession?.title || 'Recovered Meeting');
+        const restoredSource = dbMeeting?.audioSource || idbSession?.audioSource || 'microphone';
+        setAudioSource(restoredSource);
+        setTranscriptLanguage(
+          dbMeeting?.transcriptLanguage || idbSession?.transcriptLanguage || 'auto',
+          { custom: true }
+        );
+        setOutputLanguage(dbMeeting?.outputLanguage || idbSession?.outputLanguage || 'same');
+        setTemplate(dbMeeting?.template || idbSession?.template || 'general');
+
+        seenIdsRef.current = new Set(mergedSegs.map((s) => s.segmentId));
+        setSegments(mergedSegs);
+        setHighlightsSaved(mergedHighlights);
+        setDetectedLanguages([
+          ...new Set([
+            ...(dbMeeting?.detectedLanguages || []),
+            ...(idbSession?.detectedLanguages || []),
+            ...mergedSegs.map((s) => String(s?.language || '').trim().toLowerCase()).filter(Boolean),
+          ]),
+        ]);
+
+        if (dbMeeting?.notes?.summary) {
+          setSummaryState((prev) => ({
+            ...prev,
+            text: dbMeeting.notes.summary,
+            generatedAt: dbMeeting.notes.generatedAt || null,
+            providerUsed: dbMeeting.notes.providerUsed || null,
+            isLiveSnapshot: true,
+          }));
+        }
+        if (
+          (dbMeeting?.notes?.keyPoints?.length || 0) > 0 ||
+          (dbMeeting?.notes?.decisions?.length || 0) > 0 ||
+          (dbMeeting?.notes?.actionItems?.length || 0) > 0
+        ) {
+          setNotesState((prev) => ({
+            ...prev,
+            data: dbMeeting.notes,
+            isLiveSnapshot: true,
+          }));
+        }
+
+        chunkSeqRef.current = maxSeq;
+        lastUploadedSeqRef.current = dbMeeting?.audioPersistence?.lastChunkSeq || 0;
+        lastCaptureAtRef.current =
+          idbSession?.lastCaptureAt ||
+          localHint?.lastCaptureAt ||
+          localHint?.unloadedAt ||
+          (dbMeeting?.lastCaptureAt ? new Date(dbMeeting.lastCaptureAt).getTime() : null) ||
+          (dbMeeting?.audioPersistence?.lastUploadAt
+            ? new Date(dbMeeting.audioPersistence.lastUploadAt).getTime()
+            : null);
+
+        const existingGaps = Array.isArray(dbMeeting?.interruptionGaps)
+          ? dbMeeting.interruptionGaps
+          : Array.isArray(idbSession?.interruptionGaps)
+            ? idbSession.interruptionGaps
+            : [];
+        interruptionGapsRef.current = existingGaps;
+        setInterruptionGaps(existingGaps);
+
+        const inferredGapStart =
+          idbSession?.lastCaptureAt ||
+          localHint?.lastCaptureAt ||
+          localHint?.unloadedAt ||
+          (dbMeeting?.connectionLostAt ? new Date(dbMeeting.connectionLostAt).getTime() : null) ||
+          (dbMeeting?.lastCaptureAt ? new Date(dbMeeting.lastCaptureAt).getTime() : null) ||
+          (dbMeeting?.audioPersistence?.lastUploadAt
+            ? new Date(dbMeeting.audioPersistence.lastUploadAt).getTime()
+            : Date.now());
+
+        pendingGapRef.current = {
+          reason:
+            localHint?.unloadedAt || dbMeeting?.connectionLostAt
+              ? 'browser_reload_or_reopen'
+              : 'session_recovery',
+          startedAt: new Date(inferredGapStart).toISOString(),
+          seqBefore: maxSeq,
+        };
+
+        setSyncStats({
+          lastChunkSeq: lastUploadedSeqRef.current,
+          lastUploadAt: dbMeeting?.audioPersistence?.lastUploadAt || null,
+          pendingChunks: pendingList.length,
+          uploading: false,
+          isOnline: isOnlineRef.current,
+        });
+
+        // Drain any unsaved offline chunks immediately
+        if (pendingList.length > 0 && isOnlineRef.current) {
+          flushPendingChunks(String(candidateId));
+        }
+
+        // Attempt seamless auto-reattach for microphone recordings when permission is already granted
+        let canAutoReattach = false;
+        if (restoredSource === 'microphone' && navigator.permissions?.query) {
+          try {
+            const perm = await navigator.permissions.query({ name: 'microphone' });
+            canAutoReattach = perm?.state === 'granted';
+          } catch {
+            canAutoReattach = false;
+          }
+        }
+
+        const wasRecording = (dbMeeting?.status || idbSession?.status) === 'recording';
+        if (canAutoReattach && wasRecording) {
+          setRestoredSessionNotice(
+            'Active meeting restored after reload. A new microphone recorder was attached automatically under the same meeting.'
+          );
+          await startRecording({ attachToExisting: true });
+        } else {
+          setNeedsAudioReattachSynced(true);
+          setStatusSynced(RECORDING_STATES.PAUSED);
+          setRestoredSessionNotice(
+            restoredSource === 'microphone'
+              ? 'Active meeting restored automatically. Click Continue Audio to grant/resume live microphone capture or Stop Recording to finalize.'
+              : 'Active tab-audio meeting restored automatically. Click Continue Audio to re-share your tab audio or Stop Recording to finalize.'
+          );
+          publishDebugSnapshot({ needsAudioReattach: true });
+        }
+      } catch (err) {
+        console.warn('[Recovery] Unable to restore active session:', err?.message);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.id, flushPendingChunks, startRecording]);
+
+  // Explicit Stop Recording ONLY — stops audio, stops timer, flushes chunks, saves transcript/bookmarks, NO AI API calls!
+  const stopRecording = async () => {
+    const activeId = meetingIdRef.current;
+    if (
+      statusRef.current !== RECORDING_STATES.RECORDING &&
+      statusRef.current !== RECORDING_STATES.PAUSED
+    ) {
+      return;
+    }
+
+    setStatusSynced(RECORDING_STATES.STOPPING);
+    setInterimSegment(null);
+
+    if (activeStartWallMsRef.current !== null) {
+      accumulatedMsRef.current += Math.max(0, Date.now() - activeStartWallMsRef.current);
+      activeStartWallMsRef.current = null;
+    }
+    const finalSeconds = Math.max(
+      elapsedRef.current,
+      Math.floor(accumulatedMsRef.current / 1000)
+    );
+    elapsedRef.current = finalSeconds;
+    setElapsedSeconds(finalSeconds);
+
+    await audioEngineRef.current?.releaseAll();
+    setAudioEngine(null);
+
+    if (activeId) {
+      await flushPendingChunks(activeId);
+    }
+
+    const finalGaps = [...interruptionGapsRef.current];
+    if (pendingGapRef.current) {
+      const stopIso = new Date().toISOString();
+      const startMs = new Date(pendingGapRef.current.startedAt).getTime();
+      finalGaps.push({
+        reason: pendingGapRef.current.reason || 'unresumed_interruption',
+        startedAt: pendingGapRef.current.startedAt,
+        endedAt: stopIso,
+        durationMs: Number.isFinite(startMs) ? Math.max(0, Date.now() - startMs) : 0,
+        seqBefore: pendingGapRef.current.seqBefore || 0,
+        seqAfter: null,
+      });
+    }
+
+    const finalizePayload = {
+      meetingId: activeId,
+      title: titleRef.current,
+      outputLanguage: outputLanguageRef.current,
+      template: templateRef.current,
+      durationSeconds: finalSeconds,
+      recoveredTranscript: segmentsRef.current,
+      pendingGaps: finalGaps,
+      latencyMetrics:
+        latencySamplesRef.current.length > 0
+          ? {
+              sampleCount: latencyStats.sampleCount,
+              avgEndToEndMs: latencyStats.avgMs,
+              minEndToEndMs: latencyStats.minMs,
+              maxEndToEndMs: latencyStats.maxMs,
+              lastMeasuredMs: latencyStats.lastMs,
+            }
+          : null,
+    };
+
+    try {
+      const socket = socketRef.current;
+      let finalized = false;
+
+      if (socket && socket.connected && activeId) {
+        finalized = await new Promise((resolve) => {
+          const timer = setTimeout(() => resolve(false), 7000);
+          socket.once('session-completed', () => {
+            clearTimeout(timer);
+            resolve(true);
+          });
+          socket.emit('stop-session', finalizePayload, (ack) => {
+            if (!ack?.ok) {
+              clearTimeout(timer);
+              resolve(false);
+            }
+          });
+        });
+      }
+
+      if (!finalized && activeId) {
+        await api.post(`/meetings/${activeId}/finalize`, finalizePayload);
+        finalized = true;
+      }
+
+      if (finalized && activeId) {
+        await Promise.all([
+          audioBackupDb.clearMeetingChunks(activeId),
+          audioBackupDb.deleteSession(activeId),
+        ]);
+        recoveryStore.clear();
+        cleanupSocket();
+        resetCompletedSession();
+        navigate(`/app/meetings/${activeId}`);
+      } else {
+        setErrorRecoverable(true);
+        setErrorBanner(t('record.errLostOnStop'));
+        setStatusSynced(RECORDING_STATES.ERROR);
+      }
     } catch (err) {
-      isStartingRef.current = false;
-      await audioEngineRef.current?.releaseAll();
-      audioEngineRef.current = null;
-      setAudioEngine(null);
-      cleanupSocket();
-      setSocketState('disconnected');
+      setErrorRecoverable(true);
+      setErrorBanner(err.response?.data?.error || err.message || t('record.errFinalizeFailed'));
       setStatusSynced(RECORDING_STATES.ERROR);
-      setErrorRecoverable(Boolean(meetingIdRef.current || segmentsRef.current.length > 0));
-      setErrorBanner(err.message || 'Could not start recording.');
+    }
+  };
+  stopRecordingRef.current = stopRecording;
+
+  // Independent Generate Meeting Notes (never stops/pauses recording or socket)
+  const generateLiveNotes = async () => {
+    const mid = meetingIdRef.current;
+    if (!mid || notesInFlightRef.current) return null;
+
+    notesInFlightRef.current = true;
+    const isLive =
+      statusRef.current === RECORDING_STATES.RECORDING ||
+      statusRef.current === RECORDING_STATES.PAUSED;
+
+    setNotesState((prev) => ({
+      ...prev,
+      loading: true,
+      error: '',
+      success: '',
+    }));
+
+    try {
+      const { data } = await api.post(`/meetings/${mid}/notes/generate`, {
+        transcriptSnapshot: segmentsRef.current,
+        outputLanguage: outputLanguageRef.current,
+        template: templateRef.current,
+      });
+
+      const snapshotSec = elapsedRef.current;
+      setNotesState({
+        loading: false,
+        error: '',
+        success: isLive
+          ? `Meeting notes generated from live transcript snapshot up to ${formatDuration(snapshotSec)}. Subsequent discussion is not included until you regenerate.`
+          : 'Meeting notes generated successfully.',
+        data: data?.meeting?.notes || null,
+        isLiveSnapshot: Boolean(data?.isLiveSnapshot ?? isLive),
+        snapshotAtSeconds: snapshotSec,
+      });
+      return data?.meeting?.notes || null;
+    } catch (err) {
+      setNotesState((prev) => ({
+        ...prev,
+        loading: false,
+        error: err.response?.data?.error || 'Failed to generate meeting notes.',
+        success: '',
+      }));
+      return null;
+    } finally {
+      notesInFlightRef.current = false;
+    }
+  };
+
+  // Independent Generate AI Summary (never stops/pauses recording & never overwrites full Notes)
+  const generateLiveSummary = async () => {
+    const mid = meetingIdRef.current;
+    if (!mid || summaryInFlightRef.current) return null;
+
+    summaryInFlightRef.current = true;
+    const isLive =
+      statusRef.current === RECORDING_STATES.RECORDING ||
+      statusRef.current === RECORDING_STATES.PAUSED;
+
+    setSummaryState((prev) => ({
+      ...prev,
+      loading: true,
+      error: '',
+      success: '',
+    }));
+
+    try {
+      const { data } = await api.post(`/meetings/${mid}/summary/generate`, {
+        transcriptSnapshot: segmentsRef.current,
+        outputLanguage: outputLanguageRef.current,
+      });
+
+      const snapshotSec = elapsedRef.current;
+      setSummaryState({
+        loading: false,
+        error: '',
+        success: isLive
+          ? `AI summary generated from transcript snapshot up to ${formatDuration(snapshotSec)}. Regenerate anytime to include new speech.`
+          : 'AI summary generated successfully.',
+        text: data?.summary || '',
+        generatedAt: data?.generatedAt || new Date().toISOString(),
+        providerUsed: data?.providerUsed || null,
+        isLiveSnapshot: Boolean(data?.isLiveSnapshot ?? isLive),
+        snapshotAtSeconds: snapshotSec,
+      });
+      return data?.summary || '';
+    } catch (err) {
+      setSummaryState((prev) => ({
+        ...prev,
+        loading: false,
+        error: err.response?.data?.error || 'Failed to generate AI summary.',
+        success: '',
+      }));
+      return null;
+    } finally {
+      summaryInFlightRef.current = false;
     }
   };
 
@@ -707,8 +1457,15 @@ export function RecordingProvider({ children }) {
     socketRef.current?.emit('pause-session', { durationSeconds: elapsedRef.current });
   };
 
-  const resumeRecording = () => {
+  const resumeRecording = async () => {
     if (statusRef.current !== RECORDING_STATES.PAUSED) return;
+
+    // If audio engine wasn't attached yet (e.g. after browser refresh), reattach capture to the SAME meetingId
+    if (!audioEngineRef.current || needsAudioReattach) {
+      await startRecording({ attachToExisting: true });
+      return;
+    }
+
     const socket = socketRef.current;
     if (!socket || !socket.connected) {
       setErrorBanner('Stream is disconnected. Waiting for reconnection before resuming...');
@@ -727,6 +1484,7 @@ export function RecordingProvider({ children }) {
           setErrorBanner(ack?.error || 'Could not resume transcription stream.');
           return;
         }
+        activeStartWallMsRef.current = Date.now();
         setStatusSynced(RECORDING_STATES.RECORDING);
         audioEngineRef.current?.resume(250);
       }
@@ -757,9 +1515,7 @@ export function RecordingProvider({ children }) {
         (ack) => {
           isRestartingSttRef.current = false;
           if (ack?.ok) {
-            if (ack?.sttError) {
-              setErrorBanner(ack.sttError);
-            }
+            if (ack?.sttError) setErrorBanner(ack.sttError);
             if (ack?.sttReady && statusRef.current === RECORDING_STATES.RECORDING) {
               audioEngineRef.current?.restartRecorder(250);
             }
@@ -830,15 +1586,14 @@ export function RecordingProvider({ children }) {
     }
   };
 
-  const dismissRecovery = () => {
-    recoveryStore.clear();
-    setRecoveryCandidate(null);
-  };
-
   const resetFromError = () => {
     setErrorBanner('');
     setSttState({ status: 'idle', message: '' });
-    setStatusSynced(RECORDING_STATES.IDLE);
+    if (meetingIdRef.current) {
+      setStatusSynced(RECORDING_STATES.PAUSED);
+    } else {
+      setStatusSynced(RECORDING_STATES.IDLE);
+    }
   };
 
   const abortOnLogout = () => {
@@ -851,6 +1606,7 @@ export function RecordingProvider({ children }) {
   return (
     <RecordingContext.Provider
       value={{
+        meetingId: activeMeetingId,
         title,
         setTitle,
         audioSource,
@@ -866,6 +1622,7 @@ export function RecordingProvider({ children }) {
         sttState,
         sourceInfo,
         latencyStats,
+        syncStats,
         highlightsSaved,
         segments,
         interimSegment,
@@ -873,17 +1630,24 @@ export function RecordingProvider({ children }) {
         errorRecoverable,
         audioWarning,
         audioEngine,
-        recoveryCandidate,
+        restoredSessionNotice,
+        needsAudioReattach,
+        interruptionGaps,
+        notesState,
+        summaryState,
         isSessionActive: isRecordingActiveState(status),
-        startRecording,
+        startRecording: () => startRecording({ attachToExisting: false }),
+        continueRestoredAudio: () => startRecording({ attachToExisting: true }),
         pauseRecording,
         resumeRecording,
         stopRecording,
+        generateLiveNotes,
+        generateLiveSummary,
+        flushPendingChunks,
         handleTranscriptLanguageChange,
         handleOutputLanguageChange,
         handleTitleBlur,
         saveHighlight,
-        dismissRecovery,
         resetFromError,
         abortOnLogout,
       }}

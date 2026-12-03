@@ -1,16 +1,29 @@
 const STORAGE_KEY = 'vinxa_recovery_session_v1';
 
 /**
- * Persists active recording metadata and transcript segments locally so nothing is lost
- * if WebSocket connectivity drops or the tab experiences a temporary glitch.
+ * Lightweight metadata pointer for active recording sessions.
+ * Audio chunks and full recovery data are stored in IndexedDB (`audioBackupDb.js`)
+ * rather than localStorage.
  */
 export const recoveryStore = {
   save(session) {
     try {
+      if (!session?.meetingId) return;
       localStorage.setItem(
         STORAGE_KEY,
         JSON.stringify({
-          ...session,
+          meetingId: String(session.meetingId),
+          userId: session.userId ? String(session.userId) : '',
+          title: session.title || 'Untitled Meeting',
+          audioSource: session.audioSource || 'microphone',
+          transcriptLanguage: session.transcriptLanguage || 'auto',
+          outputLanguage: session.outputLanguage || 'same',
+          template: session.template || 'general',
+          status: session.status || 'recording',
+          elapsedSeconds: Number(session.elapsedSeconds) || 0,
+          lastChunkSeq: Number(session.lastChunkSeq) || 0,
+          lastCaptureAt: session.lastCaptureAt || null,
+          unloadedAt: session.unloadedAt || null,
           updatedAt: Date.now(),
         })
       );
